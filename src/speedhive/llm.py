@@ -9,6 +9,7 @@ application) resolves the same way. The model defaults to DEFAULT_MODEL when
 nothing is configured.
 """
 import copy
+import functools
 import json
 import os
 from typing import Any, List, Optional
@@ -36,6 +37,16 @@ def get_anthropic_model(org_id: Optional[int] = None) -> str:
     else:
         configured = os.environ.get("ANTHROPIC_MODEL")
     return configured or DEFAULT_MODEL
+
+
+@functools.lru_cache(maxsize=8)
+def _client(api_key: str, timeout_s: Optional[float]) -> "anthropic.Anthropic":
+    """One SDK client per (key, timeout): it owns a connection pool, so making
+    a new one per call (and never closing it) leaks sockets in a long scan."""
+    kwargs: dict = {"api_key": api_key}
+    if timeout_s:
+        kwargs["timeout"] = timeout_s
+    return anthropic.Anthropic(**kwargs)
 
 
 def _strict_schema(schema: dict) -> dict:
@@ -83,10 +94,7 @@ def call_claude_json(
 
     model_name = model or get_anthropic_model(org_id)
 
-    client_kwargs: dict = {"api_key": key}
-    if timeout_s:
-        client_kwargs["timeout"] = timeout_s
-    client = anthropic.Anthropic(**client_kwargs)
+    client = _client(key, timeout_s)
 
     output_config: dict = {"effort": effort}
     if response_schema is not None:
@@ -111,8 +119,13 @@ def call_claude_json(
             f"Claude response truncated at max_tokens={max_output_tokens or 16000} ({model_name})."
         )
 
-    text = "".join(block.text for block in message.content if block.type == "text")
-    return json.loads(text)
+    text = "".join(block.text for block in message.content if block.type == "text").strip()
+    if not text:
+        raise RuntimeError(f"Claude returned no text ({model_name}, stop_reason={message.stop_reason}).")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Claude returned text that is not JSON ({model_name}): {text[:200]}") from exc
 
 
 def parse_track_record_text_with_claude(text: str, org_id: Optional[int] = None) -> Optional[dict]:
@@ -127,19 +140,20 @@ def parse_track_record_text_with_claude(text: str, org_id: Optional[int] = None)
 
 
 def parse_track_records_bulk_with_claude(texts: List[str], org_id: Optional[int] = None) -> List[Optional[dict]]:
-    """Drop-in bulk replacement: parses an entire list of announcement texts
-    in a single Claude call instead of one call per announcement. Returns a
-    list aligned with `texts` (record dict or None per position)."""
+    """Bulk replacement: parses a list of announcement texts in chunked Claude
+    calls (duplicates sent once) instead of one call per announcement. Returns
+    a list aligned with `texts`: a record dict, None, or ParseFailed for texts
+    whose chunk failed (not cached, retried next scan)."""
     from speedhive.utils.llm_track_records import parse_track_record_texts_llm_bulk
 
     def _call(prompt: str, schema: dict) -> Any:
-        # A single call covering hundreds/thousands of announcements needs
-        # more room (both to generate and to respond) than the per-item path.
+        # One chunk (up to BULK_CHUNK_SIZE announcements) needs more room
+        # than the per-item path, but far less than a whole org in one call.
         return call_claude_json(
             prompt,
             response_schema=schema,
-            max_output_tokens=65536,
-            timeout_s=600.0,
+            max_output_tokens=32000,
+            timeout_s=300.0,
             org_id=org_id,
         )
 

@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
+from speedhive.utils.llm_track_records import ParseFailed
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -860,6 +862,11 @@ class SpeedhiveStorage:
             else:
                 fresh_results = [parse_fn(text) for text in to_parse_texts]
             for i, result in zip(to_parse_indices, fresh_results):
+                if isinstance(result, ParseFailed):
+                    # The LLM call for this text failed: not a record for now,
+                    # and not cached, so the next scan tries it again.
+                    parsed_list[i] = None
+                    continue
                 parsed_list[i] = result
                 if on_parsed is not None:
                     on_parsed(items[i]["key"], result)
