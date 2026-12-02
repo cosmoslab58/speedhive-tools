@@ -158,3 +158,18 @@ def test_client_passes_the_limiter_down_to_both_transports():
     async_transport = client.get_async_httpx_client()._transport
     assert sync_transport.rate_limiter is limiter
     assert async_transport.rate_limiter is limiter
+
+
+def test_one_limiter_works_across_two_event_loops():
+    import asyncio
+
+    from speedhive.ratelimit import RateLimiter
+
+    limiter = RateLimiter(requests_per_second=1000, max_concurrency=2)
+
+    async def use():
+        async with limiter.slot_async():
+            await limiter.acquire_async()
+
+    asyncio.run(use())
+    asyncio.run(use())   # used to raise "bound to a different event loop"

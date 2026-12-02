@@ -80,6 +80,7 @@ class RateLimiter:
             threading.BoundedSemaphore(max_concurrency) if max_concurrency else None
         )
         self._async_semaphore: asyncio.Semaphore | None = None
+        self._async_semaphore_loop: asyncio.AbstractEventLoop | None = None
 
     # -- pacing ------------------------------------------------------------
 
@@ -148,11 +149,14 @@ class RateLimiter:
             yield
 
     def _get_async_semaphore(self) -> asyncio.Semaphore:
-        # Built lazily: an asyncio.Semaphore binds to the running loop, and the
-        # limiter is usually constructed before there is one.
+        # One semaphore per event loop: an asyncio.Semaphore binds to the loop
+        # that first waits on it, so reusing one limiter across two
+        # asyncio.run() calls used to raise "bound to a different event loop".
+        loop = asyncio.get_running_loop()
         with self._lock:
-            if self._async_semaphore is None:
+            if self._async_semaphore is None or self._async_semaphore_loop is not loop:
                 self._async_semaphore = asyncio.Semaphore(self.max_concurrency)
+                self._async_semaphore_loop = loop
             return self._async_semaphore
 
     # -- observability -----------------------------------------------------
