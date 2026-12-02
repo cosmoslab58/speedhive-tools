@@ -13,6 +13,14 @@ from speedhive.workflows.track_records.import_curated import import_curated_trac
 from speedhive.wrapper import SpeedhiveClient
 
 
+def default_track_records_root() -> Path:
+    """<SPEEDHIVE_DATA_DIR>/orgs: the same root settings.json lives under, so
+    a non-default SPEEDHIVE_DATA_DIR keeps settings and curated records together."""
+    from speedhive.settings import data_root
+
+    return data_root() / "orgs"
+
+
 def default_db_path() -> Path:
     db_path = os.environ.get("SPEEDHIVE_DB_PATH")
     if db_path:
@@ -352,13 +360,13 @@ def main():
 
     p = sub.add_parser("export-curated-track-records", help="Export curated track records from the workflow store to NDJSON")
     p.add_argument("--org", type=int, required=True, help="Organization ID")
-    p.add_argument("--track-records-root", type=Path, default=Path("./data/orgs"), help="Track-record workflow storage root")
+    p.add_argument("--track-records-root", type=Path, default=default_track_records_root(), help="Track-record workflow storage root")
     p.add_argument("--output", default=None, help="Output file path (NDJSON)")
     p.set_defaults(func=_export_curated_track_records)
 
     p = sub.add_parser("import-curated-track-records", help="Import curated track records into the workflow store from NDJSON")
     p.add_argument("--org", type=int, required=True, help="Organization ID")
-    p.add_argument("--track-records-root", type=Path, default=Path("./data/orgs"), help="Track-record workflow storage root")
+    p.add_argument("--track-records-root", type=Path, default=default_track_records_root(), help="Track-record workflow storage root")
     p.add_argument("--input", required=True, help="Input file path (NDJSON)")
     p.add_argument("--mode", choices=["merge", "replace"], default="merge")
     p.set_defaults(func=_import_curated_track_records)
@@ -366,13 +374,13 @@ def main():
     p = sub.add_parser("scan-track-records", help="Diff track records against the curated store without refreshing the org cache")
     p.add_argument("--org", type=int, required=True, help="Organization ID")
     p.add_argument("--db-path", type=Path, default=default_db_path(), help="Primary SQLite cache path")
-    p.add_argument("--track-records-root", type=Path, default=Path("./data/orgs"), help="Track-records storage root")
+    p.add_argument("--track-records-root", type=Path, default=default_track_records_root(), help="Track-records storage root")
     p.set_defaults(func=_scan_track_records)
 
     p = sub.add_parser("refresh-track-records", help="Refresh the org cache if needed, then scan track records")
     p.add_argument("--org", type=int, required=True, help="Organization ID")
     p.add_argument("--db-path", type=Path, default=default_db_path(), help="Primary SQLite cache path")
-    p.add_argument("--track-records-root", type=Path, default=Path("./data/orgs"), help="Track-records storage root")
+    p.add_argument("--track-records-root", type=Path, default=default_track_records_root(), help="Track-records storage root")
     p.add_argument("--mode", choices=["full", "incremental"], default="incremental")
     p.add_argument("--force", action="store_true", help="Refresh and scan even if the cache appears fresh")
     p.add_argument("--max-events", type=int, default=None, help="Maximum number of events to refresh")
