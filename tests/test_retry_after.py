@@ -25,8 +25,11 @@ REQUEST = httpx.Request("GET", "https://api.example.com/v2/events/1/sessions")
 
 
 def reply(status: int, retry_after: str | None = None) -> httpx.Response:
+    # No request= on purpose: a real transport hands back responses before
+    # httpx.Client attaches the request, and the retry loop must cope with that
+    # (raise_for_status() on such a response raises RuntimeError).
     headers = {} if retry_after is None else {"Retry-After": retry_after}
-    return httpx.Response(status, headers=headers, request=REQUEST)
+    return httpx.Response(status, headers=headers)
 
 
 def drive(monkeypatch, replies, **kwargs):
@@ -204,3 +207,54 @@ def test_async_honours_the_http_date_form(monkeypatch):
     header = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=20), usegmt=True)
     _response, slept = drive_async(monkeypatch, [reply(429, header), reply(200)])
     assert slept[0] == pytest.approx(20.0, abs=2.0)
+
+
+# -- against a real server ---------------------------------------------------
+
+
+def test_a_real_429_is_retried_through_httpx_client(monkeypatch):
+    """End to end: a local server answers 429 once, then 200. The client must
+    retry (not raise) and return the 200."""
+    import http.server
+    import threading
+
+    from speedhive.client import Client
+
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if len(hits) == 1:
+                self.send_response(429)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = Client(base_url=f"http://127.0.0.1:{server.server_port}")
+        with client as c:
+            response = c.get_httpx_client().get("/v2/events")
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
+        assert len(hits) == 2
+    finally:
+        server.shutdown()
+
+
+def test_the_default_client_has_a_timeout():
+    from speedhive.client import Client
+
+    assert Client(base_url="http://x").timeout is not None

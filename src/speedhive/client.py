@@ -60,20 +60,25 @@ def parse_retry_after(value: Optional[str], now: Optional[datetime] = None) -> O
     return max(0.0, (when - reference).total_seconds())
 
 
+# Statuses worth trying again: rate limited, or a gateway/upstream hiccup.
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+
 class RetryAfterMixin:
     """Shared `Retry-After` handling for the sync and async transports."""
 
     max_retry_after: float
+    backoff_factor: float
 
-    def _retry_delay(self, exc: Exception, retries: int) -> float:
+    def _retry_delay(self, response: Optional[httpx.Response], retries: int) -> float:
         """How long to wait before attempt number ``retries + 1``.
 
         The server's own schedule wins when it states one. Everything else
         (no header, an unparseable one, a transport-level error with no
         response at all) falls back to exponential backoff.
         """
-        if isinstance(exc, httpx.HTTPStatusError):
-            requested = parse_retry_after(exc.response.headers.get("retry-after"))
+        if response is not None:
+            requested = parse_retry_after(response.headers.get("retry-after"))
             if requested is not None:
                 return min(requested, self.max_retry_after)
         return self.backoff_factor * (2 ** (retries - 1))
@@ -110,22 +115,28 @@ class HTTPXRetryTransport(RetryAfterMixin, httpx.HTTPTransport):
             return self._request_with_retries(request, *args, **kwargs)
 
     def _request_with_retries(self, request, *args, **kwargs):
+        # The transport sees responses before httpx.Client attaches the request
+        # to them, so raise_for_status() is not usable here: decide on the
+        # status code alone. A response that is retried is closed first, or its
+        # pooled connection leaks.
         retries = 0
         while True:
+            if self.rate_limiter is not None:
+                self.rate_limiter.acquire()
             try:
-                if self.rate_limiter is not None:
-                    self.rate_limiter.acquire()
                 response = super().handle_request(request, *args, **kwargs)
-                if response.status_code in (429, 502, 503, 504) and retries < self.max_retries:
-                    response.raise_for_status()
-                return response
-            except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+            except httpx.TransportError:
                 retries += 1
                 if retries > self.max_retries:
-                    if isinstance(exc, httpx.HTTPStatusError):
-                        return exc.response
                     raise
-                time.sleep(self._retry_delay(exc, retries))
+                time.sleep(self._retry_delay(None, retries))
+                continue
+            if response.status_code not in RETRY_STATUSES or retries >= self.max_retries:
+                return response
+            retries += 1
+            delay = self._retry_delay(response, retries)
+            response.close()
+            time.sleep(delay)
 
 
 class AsyncHTTPXRetryTransport(RetryAfterMixin, httpx.AsyncHTTPTransport):
@@ -155,20 +166,22 @@ class AsyncHTTPXRetryTransport(RetryAfterMixin, httpx.AsyncHTTPTransport):
     async def _request_with_retries(self, request, *args, **kwargs):
         retries = 0
         while True:
+            if self.rate_limiter is not None:
+                await self.rate_limiter.acquire_async()
             try:
-                if self.rate_limiter is not None:
-                    await self.rate_limiter.acquire_async()
                 response = await super().handle_async_request(request, *args, **kwargs)
-                if response.status_code in (429, 502, 503, 504) and retries < self.max_retries:
-                    response.raise_for_status()
-                return response
-            except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+            except httpx.TransportError:
                 retries += 1
                 if retries > self.max_retries:
-                    if isinstance(exc, httpx.HTTPStatusError):
-                        return exc.response
                     raise
-                await asyncio.sleep(self._retry_delay(exc, retries))
+                await asyncio.sleep(self._retry_delay(None, retries))
+                continue
+            if response.status_code not in RETRY_STATUSES or retries >= self.max_retries:
+                return response
+            retries += 1
+            delay = self._retry_delay(response, retries)
+            await response.aclose()
+            await asyncio.sleep(delay)
 
 
 @define
@@ -176,7 +189,8 @@ class BaseClient:
     base_url: str
     headers: dict[str, str] = field(factory=dict)
     cookies: dict[str, str] = field(factory=dict)
-    timeout: Optional[httpx.Timeout] = None
+    # httpx treats None as "wait forever"; a stuck connection must not hang a sync job.
+    timeout: Optional[httpx.Timeout] = field(factory=lambda: httpx.Timeout(30.0))
     verify_ssl: bool | str | ssl.SSLContext = True
     follow_redirects: bool = False
     raise_on_unexpected_status: bool = False
