@@ -12,11 +12,23 @@ import copy
 import functools
 import json
 import os
-from typing import Any, List, Optional
-
-import anthropic
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from speedhive.settings import get_org_env_var
+
+if TYPE_CHECKING:  # pragma: no cover
+    import anthropic
+
+
+def _anthropic():
+    """The SDK is an optional extra: `pip install "speedhive-tools[llm]"`."""
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise RuntimeError(
+            'Claude parsing needs the anthropic package: pip install "speedhive-tools[llm]"'
+        ) from exc
+    return anthropic
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 
@@ -46,7 +58,7 @@ def _client(api_key: str, timeout_s: Optional[float]) -> "anthropic.Anthropic":
     kwargs: dict = {"api_key": api_key}
     if timeout_s:
         kwargs["timeout"] = timeout_s
-    return anthropic.Anthropic(**kwargs)
+    return _anthropic().Anthropic(**kwargs)
 
 
 def _strict_schema(schema: dict) -> dict:

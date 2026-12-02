@@ -1,8 +1,4 @@
 {
-  "notifications": {
-    "enabled": true,
-    "de_duplicate": true
-  },
   "parsing": {
     "engine": "regex"
   },
@@ -10,9 +6,7 @@
     "min_laps": 20
   },
   "overrides": {
-    "RESEND_API_KEY": "re_yourResendApiKeyHere",
-    "NOTIFICATION_FROM_EMAIL": "announcements@yourdomain.com",
-    "NOTIFICATION_TO_EMAILS": "admin@yourdomain.com,alerts@yourdomain.com",
-    "ANTHROPIC_API_KEY": "sk-ant-yourAnthropicApiKeyHere"
+    "ANTHROPIC_API_KEY": "sk-ant-yourAnthropicApiKeyHere",
+    "ANTHROPIC_MODEL": "claude-haiku-5-5"
   }
 }

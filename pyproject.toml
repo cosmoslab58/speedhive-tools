@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "speedhive-tools"
-version = "0.9.20"
-description = "Utilities for MyLaps Event Results API."
+version = "0.10.0"
+description = "Python client, SQLite cache, analyzers and CLI for MYLAPS Speedhive race results."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-authors = [{name = "Nathan Crosty", email = "your.email@example.com"}]
+authors = [{name = "Nathan Crosty"}]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -17,12 +17,12 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
     "httpx>=0.23.0,<0.29.0",
     "attrs>=22.2.0",
     "python-dateutil>=2.8.0",
-    "anthropic>=1.17.0,<2",
     "python-dotenv>=1.0.0",
 ]
 
@@ -30,7 +30,24 @@ dependencies = [
 speedhive = "speedhive.cli.main:main"
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-cov"]
+# Claude-based announcement parsing (optional; the regex parser needs nothing).
+llm = ["anthropic>=1.17.0,<2"]
+dev = ["pytest", "pytest-cov", "ruff", "anthropic>=1.17.0,<2"]
+
+[project.urls]
+Homepage = "https://github.com/cosmoslab58/speedhive-tools"
+Issues = "https://github.com/cosmoslab58/speedhive-tools/issues"
+Changelog = "https://github.com/cosmoslab58/speedhive-tools/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length = 120
+# openapi-python-client output; regenerate rather than hand-edit.
+extend-exclude = ["src/speedhive/generated"]
+
+[tool.ruff.lint]
+# Real problems only (syntax errors, undefined names, unused imports/variables);
+# no style rewrites.
+select = ["E9", "F"]

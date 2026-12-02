@@ -333,7 +333,6 @@ async def export_org(org_id: int, out_dir: Path, client: Client, verbose: bool =
             # start timer when first session begins
             if session_start_time is None:
                 session_start_time = time.monotonic()
-            t0 = time.monotonic()
             # announcements (optional)
             # announcements (optional) - prefer sync exporter or sync client if present
             if sync_client is not None:

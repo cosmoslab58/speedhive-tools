@@ -14,7 +14,6 @@ plain JSON documents.
 Works for any org_id; nothing here is specific to any one club/organization.
 """
 import functools
-import json
 import os
 import re
 import sys
@@ -37,7 +36,6 @@ from speedhive.stores.track_records import (
     paths_for_org,
     save_candidates,
     save_curated,
-    save_json,
     save_parse_cache,
     save_rejected,
 )

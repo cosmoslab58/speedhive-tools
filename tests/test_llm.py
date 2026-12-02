@@ -95,7 +95,9 @@ def _install_fake_client(monkeypatch, text, stop_reason="end_turn"):
             calls["client"] = kwargs
             self.messages = FakeMessages()
 
-    monkeypatch.setattr(llm_mod.anthropic, "Anthropic", FakeClient)
+    import anthropic
+
+    monkeypatch.setattr(anthropic, "Anthropic", FakeClient)
     llm_mod._client.cache_clear()  # the SDK client is cached per key; drop the previous test's fake
     return calls
 

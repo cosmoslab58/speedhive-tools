@@ -1,4 +1,5 @@
 include README.md
-include requirements.txt
-recursive-include examples *
-recursive-include examples/processing *
+include CHANGELOG.md
+include LICENSE
+include settings.json.example
+recursive-include examples *.py

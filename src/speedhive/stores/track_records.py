@@ -6,7 +6,7 @@ import fcntl
 import json
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterator
+from typing import Dict, Iterator
 
 from speedhive.ndjson import atomic_write_text, load_ndjson, save_ndjson
 
