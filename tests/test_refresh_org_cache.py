@@ -97,3 +97,39 @@ def test_a_clean_full_run_still_prunes_events_gone_upstream(tmp_path):
     state = refresh_org_cache(FakeAPI(event_ids=(1,)), ORG, "full", storage=st)
     assert state["pruned"] is True
     assert state["removed_event_dirs"] >= 1
+
+
+def test_a_network_error_is_recorded_not_fatal(tmp_path):
+    import httpx
+
+    class Flaky(FakeAPI):
+        def get_event(self, event_id, include_sessions=False):
+            if event_id == 2:
+                raise httpx.ConnectTimeout("timed out")
+            return super().get_event(event_id, include_sessions)
+
+    state = refresh_org_cache(Flaky(), ORG, "incremental", storage=storage(tmp_path))
+    assert state["fetched_event_ids"] == [1]
+    assert "2" in state["failed_event_ids"]
+
+
+def test_a_capped_incremental_run_keeps_earlier_events_fetched(tmp_path):
+    st = storage(tmp_path)
+    refresh_org_cache(FakeAPI(event_ids=(1, 2, 3)), ORG, "incremental", storage=st)
+    refresh_org_cache(FakeAPI(event_ids=(1, 2, 3)), ORG, "incremental", max_events=1, storage=st)
+    third = refresh_org_cache(FakeAPI(event_ids=(1, 2, 3)), ORG, "incremental", storage=st)
+    assert third["refreshed_events"] == 0        # nothing re-downloaded after the capped run
+
+
+def test_an_event_that_always_fails_is_given_up_after_three_runs(tmp_path):
+    from speedhive.workflows.refresh_org_cache import MAX_EVENT_ATTEMPTS
+
+    st = storage(tmp_path)
+    api = FakeAPI(fail={("event", 2)})
+    for run in range(1, MAX_EVENT_ATTEMPTS + 1):
+        state = refresh_org_cache(api, ORG, "incremental", storage=st)
+    assert state["abandoned_event_ids"] == [2]
+    assert state["failed_event_ids"] == {}        # no longer forces a sync or exit 1
+    assert 2 in state["fetched_event_ids"]
+    again = refresh_org_cache(api, ORG, "incremental", storage=st)
+    assert again["refreshed_events"] == 0          # not retried every run

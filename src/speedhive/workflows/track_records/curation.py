@@ -36,6 +36,7 @@ from speedhive.stores.track_records import (
     paths_for_org,
     save_candidates,
     save_curated,
+    save_json,  # noqa: F401  re-exported: host apps call curation.save_json
     save_parse_cache,
     save_rejected,
 )
@@ -634,7 +635,6 @@ def get_cache_status(org_id, storage, track_records_root, client=None):
     }
 
 
-@_locked_by_org
 def run_sync_and_diff(org_id, storage, track_records_root, progress_cb=None, parser=None, bulk_parser=None):
     """Extract + normalize + diff for one org, against the already-synced cache
     in storage. Does NOT perform the Speedhive sync itself -- callers are
@@ -674,184 +674,188 @@ def run_sync_and_diff(org_id, storage, track_records_root, progress_cb=None, par
         on_parsed=lambda key, result: new_parse_results.__setitem__(key, result),
     )
 
-    report("Normalizing and diffing against curated records")
-    alias_map = load_json(p["alias_map"], {"aliases": {}, "always_review": []})
-    curated = load_curated(p)
-    rejected_rows = load_rejected(p).get("rejected", [])
-    rejected_keys = {
-        rejected_key(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"), r.get("date"))
-        for r in rejected_rows
-    }
-
-    curated_fastest = build_curated_fastest_index(curated)
-    # For "is this raw record already represented" purposes, identity is
-    # (class, lap time, driver) -- NOT date. The same announcement can end up
-    # with different computed dates depending on where the date comes from
-    # (the announcement's own timestamp vs. an event's overall start date --
-    # older imports used the latter), so requiring an exact date match let the
-    # same real record look "new" and get proposed as a duplicate.
-    curated_ldc = {
-        make_ldc(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"))
-        for r in curated.get("records", [])
-    }
-    rejected_ldc = {
-        make_ldc(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"))
-        for r in rejected_rows
-    }
-
-    # Fuzzy fallback index (class -> [(lapTime, driverName), ...]), consulted
-    # only when the fast exact-match ldc sets above miss. Catches the same
-    # real record surfacing again under a different lap-time format (e.g.
-    # "0:59.439" vs "59.439") or a missing middle name/initial, which would
-    # otherwise get proposed as a false "new record" candidate. Grows as
-    # candidates are accepted below so duplicates within the same scan are
-    # also caught. See NEXT_SESSION_PLAN.md item 1.
-    fuzzy_index = defaultdict(list)
-    for r in curated.get("records", []):
-        fuzzy_index[normalize_identity_part(r.get("classAbbreviation"))].append(
-            (r.get("lapTime"), r.get("driverName"))
-        )
-    for r in rejected_rows:
-        fuzzy_index[normalize_identity_part(r.get("classAbbreviation"))].append(
-            (r.get("lapTime"), r.get("driverName"))
-        )
-
-    auto_rejected = []
-    seen_flagged_keys = set()
-    candidates = []
-    seen_candidate_ldc = set()
-
-    # Records are a historical ledger, not "whoever is fastest right now" --
-    # every announcer-flagged lap that set a record at the time it happened
-    # belongs in curated eventually. So each raw row is checked individually
-    # against what's already curated/rejected; a row is a candidate whenever
-    # it isn't represented yet, regardless of whether some *other*, faster
-    # row already exists for the same class. (Comparing only the single
-    # fastest raw row per class against the current curated best -- the old
-    # behavior -- meant any non-fastest historical row could never surface:
-    # deleting it left no way for a scan to ever bring it back.)
-    for row in raw_records:
-        status, resolved = normalize_classification(row.get("classification"), alias_map)
-        ts = row.get("timestamp")
-        date_str = str(ts)[:10] if ts else None
-
-        # Anything the parser itself flagged as unreliable -- an
-        # unrecognized/ambiguous classification token, or (for the LLM
-        # parser) a low-confidence extraction -- skips human review
-        # entirely and goes straight to rejected. It's still visible and
-        # restorable from the Rejected tab if that turns out to be wrong;
-        # it just isn't presented as something to decide on.
-        #
-        # A lap announced outside a race (qualifying, practice, a grid sheet)
-        # is never a track record, so it goes the same way.
-        if not is_race_session(row.get("session_name"), row.get("session_type")):
-            reason = "not_a_race_session"
-        elif status != "ok":
-            reason = status
-        elif row.get("llm_uncertain"):
-            reason = "llm_uncertain"
-        else:
-            reason = None
-        if reason:
-            key = rejected_key(row.get("classification"), row.get("lap_time"), row.get("driver"), date_str)
-            if key in rejected_keys or key in seen_flagged_keys:
-                continue
-            seen_flagged_keys.add(key)
-            rejected_keys.add(key)
-            auto_rejected.append({
-                "classAbbreviation": row.get("classification"),
-                "lapTime": row.get("lap_time"),
-                "driverName": row.get("driver"),
-                "marque": row.get("marque"),
-                "date": date_str,
-                "rejected_at": _utc_now_iso(),
-                "reason": reason,
-            })
-            continue
-
-        secs = lap_time_to_seconds(row.get("lap_time"))
-        if secs is None:
-            # Visible in Rejected (restorable), not silently dropped: the parse
-            # result is cached, so a bare `continue` would hide it for good.
-            reason = "unparseable_lap_time"
-            key = rejected_key(row.get("classification"), row.get("lap_time"), row.get("driver"), date_str)
-            if key in rejected_keys or key in seen_flagged_keys:
-                continue
-            seen_flagged_keys.add(key)
-            rejected_keys.add(key)
-            auto_rejected.append({
-                "classAbbreviation": row.get("classification"),
-                "lapTime": row.get("lap_time"),
-                "driverName": row.get("driver"),
-                "marque": row.get("marque"),
-                "date": date_str,
-                "rejected_at": _utc_now_iso(),
-                "reason": reason,
-            })
-            continue
-
-        proposed = {
-            "classAbbreviation": resolved,
-            "lapTime": row.get("lap_time"),
-            "driverName": row.get("driver"),
-            "marque": row.get("marque"),
-            "date": date_str,
+    # Parsing (possibly minutes of Claude calls) happens above without the
+    # lock; only the read-diff-write of the org's files holds it, so UI edits
+    # are not blocked for the length of a scan.
+    with org_lock(p):
+        report("Normalizing and diffing against curated records")
+        alias_map = load_json(p["alias_map"], {"aliases": {}, "always_review": []})
+        curated = load_curated(p)
+        rejected_rows = load_rejected(p).get("rejected", [])
+        rejected_keys = {
+            rejected_key(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"), r.get("date"))
+            for r in rejected_rows
         }
-        ldc = make_ldc(resolved, proposed["lapTime"], proposed["driverName"])
-        if ldc in curated_ldc or ldc in rejected_ldc or ldc in seen_candidate_ldc:
-            continue
 
-        cls_key = normalize_identity_part(resolved)
-        if any(
-            lap_times_match(proposed["lapTime"], other_lap) and driver_names_match(proposed["driverName"], other_name)
-            for other_lap, other_name in fuzzy_index[cls_key]
-        ):
-            continue
+        curated_fastest = build_curated_fastest_index(curated)
+        # For "is this raw record already represented" purposes, identity is
+        # (class, lap time, driver) -- NOT date. The same announcement can end up
+        # with different computed dates depending on where the date comes from
+        # (the announcement's own timestamp vs. an event's overall start date --
+        # older imports used the latter), so requiring an exact date match let the
+        # same real record look "new" and get proposed as a duplicate.
+        curated_ldc = {
+            make_ldc(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"))
+            for r in curated.get("records", [])
+        }
+        rejected_ldc = {
+            make_ldc(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"))
+            for r in rejected_rows
+        }
 
-        seen_candidate_ldc.add(ldc)
-        fuzzy_index[cls_key].append((proposed["lapTime"], proposed["driverName"]))
+        # Fuzzy fallback index (class -> [(lapTime, driverName), ...]), consulted
+        # only when the fast exact-match ldc sets above miss. Catches the same
+        # real record surfacing again under a different lap-time format (e.g.
+        # "0:59.439" vs "59.439") or a missing middle name/initial, which would
+        # otherwise get proposed as a false "new record" candidate. Grows as
+        # candidates are accepted below so duplicates within the same scan are
+        # also caught. See NEXT_SESSION_PLAN.md item 1.
+        fuzzy_index = defaultdict(list)
+        for r in curated.get("records", []):
+            fuzzy_index[normalize_identity_part(r.get("classAbbreviation"))].append(
+                (r.get("lapTime"), r.get("driverName"))
+            )
+        for r in rejected_rows:
+            fuzzy_index[normalize_identity_part(r.get("classAbbreviation"))].append(
+                (r.get("lapTime"), r.get("driverName"))
+            )
 
-        current = curated_fastest.get(resolved)
-        current_public = None
-        if current is not None:
-            current_public = {k: current[k] for k in ("classAbbreviation", "lapTime", "driverName", "marque", "date")}
+        auto_rejected = []
+        seen_flagged_keys = set()
+        candidates = []
+        seen_candidate_ldc = set()
 
-        candidates.append({
-            "action": "new_record",
-            "classAbbreviation": resolved,
-            "current": current_public,
-            "proposed": proposed,
-            "raw": {
-                "event_name": row.get("event_name"),
-                "session_name": row.get("session_name"),
-                "text": row.get("text"),
-            },
-        })
+        # Records are a historical ledger, not "whoever is fastest right now" --
+        # every announcer-flagged lap that set a record at the time it happened
+        # belongs in curated eventually. So each raw row is checked individually
+        # against what's already curated/rejected; a row is a candidate whenever
+        # it isn't represented yet, regardless of whether some *other*, faster
+        # row already exists for the same class. (Comparing only the single
+        # fastest raw row per class against the current curated best -- the old
+        # behavior -- meant any non-fastest historical row could never surface:
+        # deleting it left no way for a scan to ever bring it back.)
+        for row in raw_records:
+            status, resolved = normalize_classification(row.get("classification"), alias_map)
+            ts = row.get("timestamp")
+            date_str = str(ts)[:10] if ts else None
 
-    payload = {
-        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        "org_id": org_id,
-        "candidates": candidates,
-    }
-    # Carry the notification de-dup marker across rescans, or every rescan
-    # (one runs after each curated edit) re-sends the same candidates email.
-    previous_fingerprint = load_candidates(p).get("last_notified_fingerprint")
-    if previous_fingerprint is not None:
-        payload["last_notified_fingerprint"] = previous_fingerprint
-    save_candidates(p, payload)
+            # Anything the parser itself flagged as unreliable -- an
+            # unrecognized/ambiguous classification token, or (for the LLM
+            # parser) a low-confidence extraction -- skips human review
+            # entirely and goes straight to rejected. It's still visible and
+            # restorable from the Rejected tab if that turns out to be wrong;
+            # it just isn't presented as something to decide on.
+            #
+            # A lap announced outside a race (qualifying, practice, a grid sheet)
+            # is never a track record, so it goes the same way.
+            if not is_race_session(row.get("session_name"), row.get("session_type")):
+                reason = "not_a_race_session"
+            elif status != "ok":
+                reason = status
+            elif row.get("llm_uncertain"):
+                reason = "llm_uncertain"
+            else:
+                reason = None
+            if reason:
+                key = rejected_key(row.get("classification"), row.get("lap_time"), row.get("driver"), date_str)
+                if key in rejected_keys or key in seen_flagged_keys:
+                    continue
+                seen_flagged_keys.add(key)
+                rejected_keys.add(key)
+                auto_rejected.append({
+                    "classAbbreviation": row.get("classification"),
+                    "lapTime": row.get("lap_time"),
+                    "driverName": row.get("driver"),
+                    "marque": row.get("marque"),
+                    "date": date_str,
+                    "rejected_at": _utc_now_iso(),
+                    "reason": reason,
+                })
+                continue
 
-    if auto_rejected:
-        rejected_payload = load_rejected(p)
-        rejected_payload.setdefault("rejected", []).extend(auto_rejected)
-        save_rejected(p, rejected_payload)
+            secs = lap_time_to_seconds(row.get("lap_time"))
+            if secs is None:
+                # Visible in Rejected (restorable), not silently dropped: the parse
+                # result is cached, so a bare `continue` would hide it for good.
+                reason = "unparseable_lap_time"
+                key = rejected_key(row.get("classification"), row.get("lap_time"), row.get("driver"), date_str)
+                if key in rejected_keys or key in seen_flagged_keys:
+                    continue
+                seen_flagged_keys.add(key)
+                rejected_keys.add(key)
+                auto_rejected.append({
+                    "classAbbreviation": row.get("classification"),
+                    "lapTime": row.get("lap_time"),
+                    "driverName": row.get("driver"),
+                    "marque": row.get("marque"),
+                    "date": date_str,
+                    "rejected_at": _utc_now_iso(),
+                    "reason": reason,
+                })
+                continue
 
-    # Persist newly-parsed announcements last, only after candidates/rejected
-    # have been successfully saved -- if anything above raised, nothing here
-    # gets marked cached, so a retry just redoes the same (small) amount of
-    # work rather than silently losing a result.
-    if new_parse_results:
-        parse_cache.update(new_parse_results)
-        save_parse_cache(p, {"engine": engine, "version": PARSER_VERSION, "cache": parse_cache})
+            proposed = {
+                "classAbbreviation": resolved,
+                "lapTime": row.get("lap_time"),
+                "driverName": row.get("driver"),
+                "marque": row.get("marque"),
+                "date": date_str,
+            }
+            ldc = make_ldc(resolved, proposed["lapTime"], proposed["driverName"])
+            if ldc in curated_ldc or ldc in rejected_ldc or ldc in seen_candidate_ldc:
+                continue
+
+            cls_key = normalize_identity_part(resolved)
+            if any(
+                lap_times_match(proposed["lapTime"], other_lap) and driver_names_match(proposed["driverName"], other_name)
+                for other_lap, other_name in fuzzy_index[cls_key]
+            ):
+                continue
+
+            seen_candidate_ldc.add(ldc)
+            fuzzy_index[cls_key].append((proposed["lapTime"], proposed["driverName"]))
+
+            current = curated_fastest.get(resolved)
+            current_public = None
+            if current is not None:
+                current_public = {k: current[k] for k in ("classAbbreviation", "lapTime", "driverName", "marque", "date")}
+
+            candidates.append({
+                "action": "new_record",
+                "classAbbreviation": resolved,
+                "current": current_public,
+                "proposed": proposed,
+                "raw": {
+                    "event_name": row.get("event_name"),
+                    "session_name": row.get("session_name"),
+                    "text": row.get("text"),
+                },
+            })
+
+        payload = {
+            "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "org_id": org_id,
+            "candidates": candidates,
+        }
+        # Carry the notification de-dup marker across rescans, or every rescan
+        # (one runs after each curated edit) re-sends the same candidates email.
+        previous_fingerprint = load_candidates(p).get("last_notified_fingerprint")
+        if previous_fingerprint is not None:
+            payload["last_notified_fingerprint"] = previous_fingerprint
+        save_candidates(p, payload)
+
+        if auto_rejected:
+            rejected_payload = load_rejected(p)
+            rejected_payload.setdefault("rejected", []).extend(auto_rejected)
+            save_rejected(p, rejected_payload)
+
+        # Persist newly-parsed announcements last, only after candidates/rejected
+        # have been successfully saved -- if anything above raised, nothing here
+        # gets marked cached, so a retry just redoes the same (small) amount of
+        # work rather than silently losing a result.
+        if new_parse_results:
+            parse_cache.update(new_parse_results)
+            save_parse_cache(p, {"engine": engine, "version": PARSER_VERSION, "cache": parse_cache})
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     save_ndjson(p["history"] / f"candidates_{stamp}.ndjson", payload, "candidates")

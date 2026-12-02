@@ -51,7 +51,7 @@ database at `SPEEDHIVE_DB_PATH` (default `./data/speedhive.db`).
 
 | Command | What it does |
 | :-- | :-- |
-| `sync-org --org ID [--mode full\|incremental] [--max-events N]` | Fetch an organization into the cache. Incremental (default) fetches only events not fetched before. A failed event is reported and retried on the next run (exit code 1). Full mode prunes events gone upstream, but only after an uncapped run with no failures. |
+| `sync-org --org ID [--mode full\|incremental] [--max-events N]` | Fetch an organization into the cache. Incremental (default) fetches only events not fetched before. A failed event (API error or network error) is reported and retried on the next run (exit code 1); after 3 failed runs in a row it is given up on. Full mode prunes events gone upstream, but only after an uncapped run with no failures. |
 | `import-dump --org ID --dump-dir DIR` | Load an offline NDJSON dump into the cache |
 | `export-db-dump --org ID --output-dir DIR` | Write the cached organization out as NDJSON files |
 | `export-dump --org ID --output DIR` | Scrape straight from the API to NDJSON, no database |
@@ -154,7 +154,8 @@ and queues anything new for a person to review.
 3. Finds that should not be trusted go straight to `rejected.ndjson` with a reason:
    `not_a_race_session` (only race laps count), `unparseable_lap_time`, `ambiguous` (an
    unknown class; see the alias map), or `llm_uncertain` (Claude was unsure, or the lap time
-   or class it returned is not actually in the announcement). Rejected entries can be restored.
+   or class it returned is not actually in the announcement). Rejected entries can be restored;
+   an `unparseable_lap_time` one comes back rejected, so add it by hand with the correct time.
 4. **Review**: approve candidates into `curated.ndjson` in speedhive-tools-ui, or all at once
    with `speedhive.workflows.track_records.curation.approve_all_candidates(paths)`.
 
@@ -163,8 +164,10 @@ Parsing is regex by default. To use Claude instead, install the `[llm]` extra, s
 `ANTHROPIC_API_KEY`. Announcements go to Claude in batches of 200, each text sent once; a
 batch that fails is retried on the next scan.
 
-Every function that changes these files takes a per-organization lock, so a scan and an edit
-made at the same moment do not overwrite each other.
+Every library function that changes these files takes a per-organization lock
+(`speedhive.stores.track_records.org_lock`), so a scan and an edit made at the same moment do
+not overwrite each other. A scan holds it only while comparing and saving, not while parsing.
+A host app that writes these files itself should take the same lock.
 
 **Class aliases** (`track_records/class_alias_map.json`) map the class names announcers use
 onto your canonical ones, and list names that always need a person to decide:

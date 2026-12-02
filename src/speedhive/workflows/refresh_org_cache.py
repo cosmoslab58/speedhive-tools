@@ -9,9 +9,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 
+import httpx
+
 from speedhive.errors import SpeedhiveError
 from speedhive.storage import SpeedhiveStorage
 from speedhive.wrapper import SpeedhiveClient
+
+
+# Errors one event or session can hit after the client's own retries; they are
+# recorded and retried next run instead of stopping the refresh.
+FETCH_ERRORS = (SpeedhiveError, httpx.TransportError)
+
+# After this many consecutive runs failing on the same event, stop retrying it
+# (it is marked fetched with whatever is cached) so it can't force a refresh forever.
+MAX_EVENT_ATTEMPTS = 3
 
 
 def _utc_now_iso() -> str:
@@ -158,8 +169,22 @@ def refresh_org_cache(
     refreshed_events = 0
     refreshed_sessions = 0
     known_session_ids: Set[int] = set() if mode == "full" else set(previous_session_ids)
-    fetched_event_ids: Set[int] = (set() if mode == "full" else set(previous_event_ids)) & current_event_id_set
+    if mode == "full":
+        fetched_event_ids: Set[int] = set()
+    elif max_events is None:
+        fetched_event_ids = set(previous_event_ids) & current_event_id_set
+    else:
+        # A capped run sees only part of the listing; keep the rest as fetched.
+        fetched_event_ids = set(previous_event_ids)
     failed_event_ids: Dict[int, str] = {}
+    previous_attempts = {
+        eid: int(n)
+        for eid, n in ((_safe_int(k), v) for k, v in (previous_state.get("failed_event_attempts") or {}).items())
+        if eid is not None and isinstance(n, int)
+    }
+    abandoned_event_ids: Set[int] = {
+        eid for eid in (_safe_int(v) for v in previous_state.get("abandoned_event_ids") or []) if eid is not None
+    }
 
     for event in events:
         if not isinstance(event, dict):
@@ -173,7 +198,7 @@ def refresh_org_cache(
         try:
             event_detail = client.get_event(event_id, include_sessions=True) or {}
             sessions = client.get_sessions(event_id) or []
-        except SpeedhiveError as exc:
+        except FETCH_ERRORS as exc:
             failed_event_ids[event_id] = str(exc)[:300]
             continue
         with storage.connect() as conn:
@@ -195,7 +220,7 @@ def refresh_org_cache(
                 laps = client.get_laps(sid) or []
                 announcements = client.get_announcements(sid) or []
                 lap_chart = client.get_lap_chart(sid) or []
-            except SpeedhiveError as exc:
+            except FETCH_ERRORS as exc:
                 # Keep whatever is cached for this session; retry the event next run.
                 failed_event_ids[event_id] = f"session {sid}: {str(exc)[:280]}"
                 event_complete = False
@@ -217,6 +242,20 @@ def refresh_org_cache(
 
     removed_event_dirs = 0
     removed_session_dirs = 0
+    # Count consecutive failures per event; give up on one after MAX_EVENT_ATTEMPTS.
+    failed_event_attempts: Dict[int, int] = {}
+    for eid in failed_event_ids:
+        attempts = previous_attempts.get(eid, 0) + 1
+        if attempts >= MAX_EVENT_ATTEMPTS:
+            abandoned_event_ids.add(eid)
+            fetched_event_ids.add(eid)
+        else:
+            failed_event_attempts[eid] = attempts
+    # An abandoned event that was tried again this run (backfill, full mode) and worked is back to normal.
+    abandoned_event_ids -= {eid for eid in refresh_event_ids if eid not in failed_event_ids}
+    for eid in abandoned_event_ids:
+        failed_event_ids.pop(eid, None)
+
     pruned = mode == "full" and cleanup_on_full and max_events is None and not failed_event_ids
     if pruned:
         storage_removed_events, storage_removed_sessions = storage.prune_org(org_id, current_event_id_set, known_session_ids)
@@ -246,6 +285,8 @@ def refresh_org_cache(
         "cached_session_ids": sorted(known_session_ids),
         "fetched_event_ids": sorted(fetched_event_ids),
         "failed_event_ids": {str(k): v for k, v in sorted(failed_event_ids.items())},
+        "failed_event_attempts": {str(k): v for k, v in sorted(failed_event_attempts.items())},
+        "abandoned_event_ids": sorted(abandoned_event_ids),
         "pruned": pruned,
         "new_events_detected": len(new_event_ids),
         "backfill_events_requested": int(max(0, recent_backfill_events)),

@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import threading
 from pathlib import Path
 from typing import Dict, Iterator
+
+try:  # POSIX only; elsewhere the thread lock alone still serializes one process
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 from speedhive.ndjson import atomic_write_text, load_ndjson, save_ndjson
 
@@ -104,10 +108,12 @@ def org_lock(paths: Dict[str, Path]) -> Iterator[None]:
             return
         directory.mkdir(parents=True, exist_ok=True)
         with open(directory / ".lock", "a+") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX)
             depth[key] = 1
             try:
                 yield
             finally:
                 depth[key] = 0
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(handle, fcntl.LOCK_UN)

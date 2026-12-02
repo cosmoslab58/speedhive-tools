@@ -18,8 +18,10 @@
   `RuntimeError` on the first retry. Retried responses are closed. Requests default to a
   30-second timeout instead of none.
 - `sync-org`: an interrupted or partly failed refresh no longer makes unfetched events look
-  cached. Failed events are reported and retried next run. A full refresh prunes only after an
-  uncapped run with no failures, and a failed request never overwrites cached data.
+  cached. Failed events (API or network errors) are reported and retried next run, and given up
+  on after 3 failed runs in a row. A capped run (`--max-events`) no longer makes the next run
+  download everything again. A full refresh prunes only after an uncapped run with no failures,
+  and a failed request never overwrites cached data.
 - The `export-events`, `export-sessions`, `export-results`, `export-laps`, `export-lap-chart`,
   `export-announcements` and `export-championships` commands run. They were listed in `--help`
   but never dispatched, and built their client with an invalid call.
@@ -31,8 +33,9 @@
   - The parse cache is versioned, so parser fixes reach announcements scanned before.
   - Manual adds and edits refuse an invalid lap time.
   - Approve-all can no longer approve the same record twice after a crash.
-  - A per-organization lock stops a scan and an edit made at the same time from overwriting
-    each other.
+  - A per-organization lock (`org_lock`) stops a scan and an edit made at the same time from
+    overwriting each other. A scan holds it only while comparing and saving, not while parsing.
+    The lock uses `fcntl` where available (Linux, macOS) and a thread lock elsewhere.
 - Claude parsing:
   - Announcements are sent in batches of 200, each text once, as JSON lines; one announcement
     can no longer fake another's line.
@@ -43,6 +46,8 @@
 - The track-records folder defaults to `<SPEEDHIVE_DATA_DIR>/orgs`, next to `settings.json`,
   instead of a fixed `./data/orgs`.
 - `RateLimiter` can be reused across event loops.
+- The parse cache is rebuilt once after upgrading (its format is versioned now), so the first scan
+  of an organization that uses Claude parses every announcement again.
 - The Gotify notification sends its token in a header, not the URL.
 - `__version__` reports the installed version.
 
