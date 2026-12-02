@@ -115,6 +115,40 @@ class TestSpeedhiveClientParseResponse:
         assert result == {"name": "test", "value": 123}
 
 
+    def _real(self, status, content):
+        from http import HTTPStatus
+        from speedhive.generated.types import Response
+
+        return Response(status_code=HTTPStatus(status), content=content, headers={}, parsed=None)
+
+    def test_an_http_error_raises_a_speedhive_error_not_attributeerror(self):
+        import pytest
+        from speedhive.errors import SpeedhiveHTTPError
+
+        with pytest.raises(SpeedhiveHTTPError) as e:
+            SpeedhiveClient._parse_response(self._real(404, b"not found"))
+        assert e.value.status_code == 404
+
+    def test_a_non_json_2xx_body_raises_instead_of_becoming_empty(self):
+        import pytest
+        from speedhive.errors import SpeedhiveResponseError
+
+        with pytest.raises(SpeedhiveResponseError):
+            SpeedhiveClient._parse_response(self._real(200, b"<html>maintenance</html>"))
+
+    def test_the_generated_unexpected_status_is_the_exported_one(self):
+        import speedhive
+        from speedhive.generated.errors import UnexpectedStatus
+
+        assert speedhive.UnexpectedStatus is UnexpectedStatus
+
+    def test_the_unset_sentinel_is_the_generated_one(self):
+        import speedhive
+        from speedhive.generated.types import UNSET
+
+        assert speedhive.UNSET is UNSET
+
+
 class TestNDJSONToSQLite:
     """Test the SQLite extractor."""
 

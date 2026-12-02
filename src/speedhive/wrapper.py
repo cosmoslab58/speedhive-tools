@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Dict, Iterator, List, Optional
 
 from attrs import define, field
 
 from speedhive.client import Client, AuthenticatedClient
+from speedhive.errors import SpeedhiveHTTPError, SpeedhiveResponseError
 from speedhive.generated.api.system_time_controller import get_time as time_api
 from speedhive.generated.api.organization_controller import get_event_list, get_organization, get_championship_list
 from speedhive.generated.api.event_controller import get_event, get_session_list
@@ -21,7 +21,6 @@ from speedhive.generated.api.session_controller import (
 )
 from speedhive.generated.api.championship_controller import get_championship
 from speedhive.generated.models.time import Time as TimeModel
-from speedhive.utils.lap_analysis import parse_track_record_text
 
 
 def flatten_sessions(payload: Any) -> List[Dict[str, Any]]:
@@ -93,15 +92,27 @@ class SpeedhiveClient:
 
     @staticmethod
     def _parse_response(response) -> Any:
+        """Decode a generated-client response, or raise.
+
+        An HTTP error status raises SpeedhiveHTTPError and a 2xx body that is
+        not JSON raises SpeedhiveResponseError. Neither is turned into None or
+        [], because callers that cache results would otherwise overwrite good
+        data with an empty answer from a failed request. An empty 2xx body is
+        a real "nothing here" and answers None.
+        """
         status_code = getattr(response, "status_code", None)
-        if isinstance(status_code, int) and status_code >= 400:
-            response.raise_for_status()
-        if not response.content:
+        status_code = int(status_code) if isinstance(status_code, int) else 200  # HTTPStatus is an int
+        content = getattr(response, "content", b"") or b""
+        if status_code >= 400:
+            raise SpeedhiveHTTPError(status_code, content)
+        if not content:
             return None
         try:
-            return json.loads(response.content)
-        except Exception:
-            return None
+            return json.loads(content)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise SpeedhiveResponseError(
+                f"Speedhive API returned HTTP {status_code} with a body that is not JSON", content
+            ) from exc
 
     # Organization
     def get_organization(self, org_id: int) -> Optional[Dict[str, Any]]:
