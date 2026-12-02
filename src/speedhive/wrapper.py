@@ -75,6 +75,7 @@ class SpeedhiveClient:
         timeout: float = 30.0,
         **kwargs: Any,
     ) -> "SpeedhiveClient":
+        """Build a client for the public Speedhive API (pass `token` for endpoints that need one)."""
         if token:
             low_client = AuthenticatedClient(
                 base_url=base_url,
@@ -116,10 +117,12 @@ class SpeedhiveClient:
 
     # Organization
     def get_organization(self, org_id: int) -> Optional[Dict[str, Any]]:
+        """One organization, or None if the API returns an empty body. Raises SpeedhiveHTTPError on an error status."""
         response = get_organization.sync_detailed(id=org_id, client=self.client)
         return self._parse_response(response)
 
     def get_events(self, org_id: int, limit: Optional[int] = None, offset: int = 0) -> List[Dict[str, Any]]:
+        """One page of an organization's events (`limit` per page, from `offset`). Raises SpeedhiveHTTPError on an error status."""
         kwargs = {"id": org_id, "client": self.client, "offset": offset}
         if limit is not None:
             kwargs["count"] = limit
@@ -130,6 +133,7 @@ class SpeedhiveClient:
         return result if isinstance(result, list) else []
 
     def iter_events(self, org_id: int, page_size: int = 100) -> Iterator[Dict[str, Any]]:
+        """Every event of an organization, fetching `page_size` at a time."""
         offset = 0
         while True:
             events = self.get_events(org_id=org_id, limit=page_size, offset=offset)
@@ -142,21 +146,25 @@ class SpeedhiveClient:
 
     # Event
     def get_event(self, event_id: int, include_sessions: bool = False) -> Optional[Dict[str, Any]]:
+        """One event; `include_sessions=True` embeds its sessions. Raises SpeedhiveHTTPError on an error status."""
         response = get_event.sync_detailed(
             id=event_id, client=self.client, sessions=include_sessions
         )
         return self._parse_response(response)
 
     def get_sessions(self, event_id: int) -> List[Dict[str, Any]]:
+        """Every session of an event, flattened out of nested groups. Raises SpeedhiveHTTPError on an error status."""
         response = get_session_list.sync_detailed(id=event_id, client=self.client)
         return flatten_sessions(self._parse_response(response))
 
     # Session
     def get_session(self, session_id: int) -> Optional[Dict[str, Any]]:
+        """One session. Raises SpeedhiveHTTPError on an error status."""
         response = get_session.sync_detailed(id=session_id, client=self.client)
         return self._parse_response(response)
 
     def get_laps(self, session_id: int, flatten: bool = True) -> List[Dict[str, Any]]:
+        """Every lap of a session; `flatten=True` gives one row per lap with its competitor. Raises SpeedhiveHTTPError on an error status."""
         response = get_all_lap_times.sync_detailed(id=session_id, client=self.client)
         result = self._parse_response(response)
         if isinstance(result, dict):
@@ -185,6 +193,7 @@ class SpeedhiveClient:
         return flat
 
     def get_results(self, session_id: int) -> List[Dict[str, Any]]:
+        """The classification (finishing order) of a session. Raises SpeedhiveHTTPError on an error status."""
         response = get_classification.sync_detailed(id=session_id, client=self.client)
         result = self._parse_response(response)
         if isinstance(result, dict):
@@ -192,6 +201,7 @@ class SpeedhiveClient:
         return result if isinstance(result, list) else []
 
     def get_announcements(self, session_id: int) -> List[Dict[str, Any]]:
+        """Race-control announcements of a session. Raises SpeedhiveHTTPError on an error status."""
         response = get_announcements.sync_detailed(id=session_id, client=self.client)
         result = self._parse_response(response)
         if isinstance(result, dict):
@@ -199,6 +209,7 @@ class SpeedhiveClient:
         return result if isinstance(result, list) else []
 
     def get_lap_chart(self, session_id: int) -> List[Dict[str, Any]]:
+        """Position by lap: one row per lap with the running order. Raises SpeedhiveHTTPError on an error status."""
         response = get_lap_chart.sync_detailed(id=session_id, client=self.client)
         result = self._parse_response(response)
         if isinstance(result, dict):
@@ -239,16 +250,19 @@ class SpeedhiveClient:
 
     # Championships
     def get_championships(self, org_id: int) -> List[Dict[str, Any]]:
+        """An organization's championships. Raises SpeedhiveHTTPError on an error status."""
         response = get_championship_list.sync_detailed(id=org_id, client=self.client)
         result = self._parse_response(response)
         return result if isinstance(result, list) else []
 
     def get_championship(self, championship_id: int) -> Optional[Dict[str, Any]]:
+        """One championship with its standings. Raises SpeedhiveHTTPError on an error status."""
         response = get_championship.sync_detailed(id=championship_id, client=self.client)
         return self._parse_response(response)
 
     # Utility
     def get_server_time(self) -> Optional[TimeModel]:
+        """Speedhive's server time. Raises SpeedhiveHTTPError on an error status."""
         return time_api.sync(client=self.client)
 
 
