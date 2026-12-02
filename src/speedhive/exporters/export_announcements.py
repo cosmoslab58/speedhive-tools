@@ -108,7 +108,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.session and not args.org:
         parser.error("Either --session or --org is required")
 
-    client = SpeedhiveClient(token=args.token)
+    client = SpeedhiveClient.create(token=args.token)
 
     if args.session:
         return export_session_announcements(client, args.session, args.output, args.verbose)

@@ -1,5 +1,6 @@
 """Auto-discovery of exporter/workflow/analyzer modules."""
 
+import argparse
 import importlib
 import pkgutil
 
@@ -38,29 +39,20 @@ def discover_modules():
     return found
 
 def register_discovered(subparsers):
+    """Add one subcommand per discovered module that has no explicit command.
+
+    Everything after the command name is handed to the module's own
+    ``main(argv)`` untouched (its own parser, flags and ``--help``), so these
+    commands behave exactly like running the module directly.
+    """
     for cmd, mod, cat in discover_modules():
         if cmd in subparsers.choices:
             continue
-        if hasattr(mod, "register_subparser") and callable(getattr(mod, "register_subparser")):
-            try:
-                sp = subparsers.add_parser(cmd, help=f"{cat} ({cmd})")
-            except Exception:
-                # If add_parser fails (e.g. conflicting name already added), skip or handle
-                continue
-            try:
-                mod.register_subparser(sp)
-                sp.set_defaults(_module=mod)
-            except Exception as e:
-                # Print exception or log it to help debugging
-                import traceback
-                print(f"Error registering subparser for {cmd}: {e}")
-                traceback.print_exc()
-                sp.add_argument("extra_args", nargs="*")
-                sp.set_defaults(_module=mod)
-        else:
-            try:
-                sp = subparsers.add_parser(cmd, help=f"{cat} ({cmd})")
-                sp.add_argument("extra_args", nargs="*")
-                sp.set_defaults(_module=mod)
-            except Exception:
-                continue
+        summary = (mod.__doc__ or "").strip().splitlines()
+        help_text = summary[0].rstrip(".") if summary else f"{cat} ({cmd})"
+        try:
+            sp = subparsers.add_parser(cmd, help=help_text, add_help=False, prefix_chars="\0")
+        except Exception:
+            continue
+        sp.add_argument("extra_args", nargs=argparse.REMAINDER)
+        sp.set_defaults(_module=mod)

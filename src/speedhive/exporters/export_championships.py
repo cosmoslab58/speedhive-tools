@@ -138,7 +138,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.org and not args.championship:
         parser.error("Either --org or --championship is required")
 
-    client = SpeedhiveClient(token=args.token)
+    client = SpeedhiveClient.create(token=args.token)
 
     if args.championship:
         return export_championship_standings(client, args.championship, args.output, args.format, args.verbose)

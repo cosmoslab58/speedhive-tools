@@ -174,7 +174,7 @@ async def export_org(org_id: int, out_dir: Path, client: Client, verbose: bool =
     import asyncio
     if export_events and getattr(export_events, "fetch_events_for_org", None) and SpeedhiveClient is not None:
         # Use sync wrapper in a thread
-        sync_client = SpeedhiveClient(token=getattr(client, 'token', None) if hasattr(client, 'token') else None)
+        sync_client = SpeedhiveClient.create(token=getattr(client, 'token', None) if hasattr(client, 'token') else None)
         try:
             events_payload = await asyncio.to_thread(export_events.fetch_events_for_org, sync_client, org_id, max_events)
         except Exception:
@@ -253,7 +253,7 @@ async def export_org(org_id: int, out_dir: Path, client: Client, verbose: bool =
     sync_client = None
     if SpeedhiveClient is not None:
         try:
-            sync_client = SpeedhiveClient(token=token)
+            sync_client = SpeedhiveClient.create(token=token)
         except Exception:
             sync_client = None
 

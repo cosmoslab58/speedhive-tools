@@ -27,7 +27,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args(argv)
 
-    client = SpeedhiveClient(token=args.token)
+    client = SpeedhiveClient.create(token=args.token)
 
     if args.verbose:
         print(f"Fetching lap chart for session {args.session_id}...", file=sys.stderr)

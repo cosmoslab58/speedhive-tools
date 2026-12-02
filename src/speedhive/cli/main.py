@@ -418,9 +418,11 @@ def main():
     args = parser.parse_args()
     if hasattr(args, "func"):
         return args.func(args)
-    else:
-        parser.print_help()
-        return 1
+    if hasattr(args, "_module"):
+        # Discovered command: the module parses its own arguments.
+        return args._module.main(list(args.extra_args or []))
+    parser.print_help()
+    return 1
 
 
 if __name__ == "__main__":

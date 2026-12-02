@@ -298,3 +298,33 @@ def test_configure_org_wizard_default_model_is_not_pinned(tmp_path, monkeypatch)
 
     assert data["overrides"]["ANTHROPIC_API_KEY"] == "sk-ant-test-key"
     assert "ANTHROPIC_MODEL" not in data["overrides"]
+
+
+def test_discovered_export_commands_run_their_module(monkeypatch):
+    """export-events and friends used to be listed in --help, then print usage
+    and exit 1 because nothing dispatched them."""
+    import sys
+
+    from speedhive.cli import main as cli_main
+    from speedhive.exporters import export_events
+
+    seen = {}
+
+    def fake_main(argv):
+        seen["argv"] = argv
+        return 0
+
+    monkeypatch.setattr(export_events, "main", fake_main)
+    monkeypatch.setattr(sys, "argv", ["speedhive", "export-events", "30476", "--limit", "2"])
+    assert cli_main.main() == 0
+    assert seen["argv"] == ["30476", "--limit", "2"]
+
+
+def test_no_exporter_builds_the_client_with_a_token_kwarg():
+    """SpeedhiveClient(token=...) never existed; .create(token=...) does."""
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[1] / "src" / "speedhive"
+    offenders = [str(p) for p in root.rglob("*.py") if re.search(r"SpeedhiveClient\(token=", p.read_text())]
+    assert offenders == []
