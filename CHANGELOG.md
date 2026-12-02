@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.10.1 (2026-12-02)
 
 - `refresh_org_cache` takes optional `progress(phase, **fields)` and `should_stop()` hooks, so a
   host app can show progress and stop a sync. A stopped run saves what it fetched, never prunes,
   and the next run picks up the rest.
+- Tidy: CI and the README lint the whole repo (tests and examples too), and the unused imports
+  that turned up are gone.
 
 ## 0.10.0 (2026-12-02)
 

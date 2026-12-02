@@ -217,7 +217,7 @@ git clone https://github.com/cosmoslab58/speedhive-tools
 cd speedhive-tools
 pip install -e ".[dev]"
 pytest
-ruff check src/
+ruff check .
 ./speedhive --help        # run the CLI from the checkout without installing
 ```
 

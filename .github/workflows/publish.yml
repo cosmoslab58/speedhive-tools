@@ -27,7 +27,7 @@ jobs:
 
       # A failing test or lint stops the release: nothing is published.
       - name: Lint
-        run: ruff check src/
+        run: ruff check .
 
       - name: Run tests
         run: pytest -q

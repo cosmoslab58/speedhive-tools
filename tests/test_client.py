@@ -1,6 +1,4 @@
 import httpx
-import pytest
-from unittest.mock import patch
 
 from speedhive.client import BaseClient, Client, AuthenticatedClient
 

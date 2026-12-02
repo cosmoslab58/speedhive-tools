@@ -1,6 +1,4 @@
 import json
-import pytest
-from pathlib import Path
 from speedhive.storage import SpeedhiveStorage
 from speedhive.exporters.export_db_dump import export_db_dump, main as export_main
 
