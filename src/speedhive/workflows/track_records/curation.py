@@ -519,8 +519,16 @@ def get_cache_status(org_id, storage, track_records_root, client=None):
             # Query Speedhive's latest 5 events for this organization
             online_events = client.get_events(org_id, limit=5) or []
             if online_events:
-                cached_events = storage.get_events(org_id).payload or []
-                cached_ids = {e.get("id") for e in cached_events if e.get("id")}
+                # Events that were actually fetched, not merely listed: an
+                # interrupted refresh saves the listing first, so the listing
+                # alone would make missing events look cached.
+                refresh_state = storage.get_refresh_state(org_id).payload or {}
+                if isinstance(refresh_state.get("fetched_event_ids"), list):
+                    cached_ids = set(refresh_state["fetched_event_ids"])
+                else:
+                    cached_events = storage.get_events(org_id).payload or []
+                    cached_ids = {e.get("id") for e in cached_events if e.get("id")}
+                failed_pending = bool(refresh_state.get("failed_event_ids"))
 
                 # 1. Check for new event IDs not present in cache
                 has_new_events = False
@@ -567,6 +575,11 @@ def get_cache_status(org_id, storage, track_records_root, client=None):
             else:
                 needs_sync = False
                 check_source = "no_online_events"
+
+            if online_events and failed_pending:
+                # The last refresh left events unfetched; retry them.
+                needs_sync = True
+                check_source = "failed_events_pending"
 
             # Cache the status check
             _online_status_cache[org_id] = (now, needs_sync, check_source)

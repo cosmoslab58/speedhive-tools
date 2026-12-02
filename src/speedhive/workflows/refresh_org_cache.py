@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 
+from speedhive.errors import SpeedhiveError
 from speedhive.storage import SpeedhiveStorage
 from speedhive.wrapper import SpeedhiveClient
 
@@ -86,8 +87,22 @@ def refresh_org_cache(
     """Refresh cache for one organization.
 
     Modes:
-    - `full`: refresh all current events/sessions and optionally clean old cache directories.
-    - `incremental`: refresh only new events not seen before (+ optional recent-event backfill).
+    - `full`: refresh all current events/sessions and optionally prune cached
+      events/sessions that no longer exist upstream.
+    - `incremental`: refresh only events not fetched before (+ optional
+      recent-event backfill).
+
+    "Fetched" means the event's detail and every one of its sessions were
+    saved. That set (`fetched_event_ids` in the refresh state) is tracked
+    separately from the event *listing*, so an interrupted or partly failed
+    run leaves the missing events to be picked up next time instead of
+    looking cached. One failing event or session (an API error after retries)
+    is reported in `failed_event_ids` and does not stop the run; nothing
+    already cached is overwritten by a failed request.
+
+    Pruning in full mode only happens when the run saw the whole listing
+    (`max_events` unset) and every event was fetched; otherwise a capped or
+    partly failed run would delete good cached data.
     """
     mode = (mode or "incremental").strip().lower()
     if mode not in {"full", "incremental"}:
@@ -98,11 +113,17 @@ def refresh_org_cache(
         previous_state = {}
 
     previous_event_rows = storage.get_events(org_id).payload or []
-    previous_event_ids = {
-        _safe_int(event.get("id"))
-        for event in previous_event_rows
-        if isinstance(event, dict) and _safe_int(event.get("id")) is not None
-    }
+    if isinstance(previous_state.get("fetched_event_ids"), list):
+        previous_event_ids = {
+            eid for eid in (_safe_int(v) for v in previous_state["fetched_event_ids"]) if eid is not None
+        }
+    else:
+        # State written before fetched_event_ids existed: the listing is the best record we have.
+        previous_event_ids = {
+            _safe_int(event.get("id"))
+            for event in previous_event_rows
+            if isinstance(event, dict) and _safe_int(event.get("id")) is not None
+        }
     previous_session_ids = {
         _safe_int(session_id)
         for session_id in storage.load_session_payloads(org_id).keys()
@@ -137,6 +158,8 @@ def refresh_org_cache(
     refreshed_events = 0
     refreshed_sessions = 0
     known_session_ids: Set[int] = set() if mode == "full" else set(previous_session_ids)
+    fetched_event_ids: Set[int] = (set() if mode == "full" else set(previous_event_ids)) & current_event_id_set
+    failed_event_ids: Dict[int, str] = {}
 
     for event in events:
         if not isinstance(event, dict):
@@ -147,13 +170,18 @@ def refresh_org_cache(
         if event_id not in refresh_event_ids:
             continue
 
-        event_detail = client.get_event(event_id, include_sessions=True) or {}
-        sessions = client.get_sessions(event_id) or []
+        try:
+            event_detail = client.get_event(event_id, include_sessions=True) or {}
+            sessions = client.get_sessions(event_id) or []
+        except SpeedhiveError as exc:
+            failed_event_ids[event_id] = str(exc)[:300]
+            continue
         with storage.connect() as conn:
             storage.save_event(event_id, org_id, event_detail, saved_at=refresh_saved_at, conn=conn)
             storage.save_event_sessions(event_id, org_id, sessions, saved_at=refresh_saved_at, conn=conn)
         refreshed_events += 1
 
+        event_complete = True
         for session in sessions:
             if not isinstance(session, dict):
                 continue
@@ -161,11 +189,19 @@ def refresh_org_cache(
             if sid is None:
                 continue
 
-            session_detail = client.get_session(sid) or {}
-            results = client.get_results(sid) or []
-            laps = client.get_laps(sid) or []
-            announcements = client.get_announcements(sid) or []
-            lap_chart = client.get_lap_chart(sid) or []
+            try:
+                session_detail = client.get_session(sid) or {}
+                results = client.get_results(sid) or []
+                laps = client.get_laps(sid) or []
+                announcements = client.get_announcements(sid) or []
+                lap_chart = client.get_lap_chart(sid) or []
+            except SpeedhiveError as exc:
+                # Keep whatever is cached for this session; retry the event next run.
+                failed_event_ids[event_id] = f"session {sid}: {str(exc)[:280]}"
+                event_complete = False
+                if sid in previous_session_ids:
+                    known_session_ids.add(sid)
+                continue
             with storage.connect() as conn:
                 storage.save_session(sid, event_id, org_id, session_detail, saved_at=refresh_saved_at, conn=conn)
                 storage.save_results(sid, event_id, org_id, results, saved_at=refresh_saved_at, conn=conn)
@@ -176,9 +212,13 @@ def refresh_org_cache(
             known_session_ids.add(sid)
             refreshed_sessions += 1
 
+        if event_complete:
+            fetched_event_ids.add(event_id)
+
     removed_event_dirs = 0
     removed_session_dirs = 0
-    if mode == "full" and cleanup_on_full:
+    pruned = mode == "full" and cleanup_on_full and max_events is None and not failed_event_ids
+    if pruned:
         storage_removed_events, storage_removed_sessions = storage.prune_org(org_id, current_event_id_set, known_session_ids)
         removed_event_dirs += storage_removed_events
         removed_session_dirs += storage_removed_sessions
@@ -204,6 +244,9 @@ def refresh_org_cache(
         "championships_cached": len(championships),
         "cached_event_ids": sorted(current_event_id_set),
         "cached_session_ids": sorted(known_session_ids),
+        "fetched_event_ids": sorted(fetched_event_ids),
+        "failed_event_ids": {str(k): v for k, v in sorted(failed_event_ids.items())},
+        "pruned": pruned,
         "new_events_detected": len(new_event_ids),
         "backfill_events_requested": int(max(0, recent_backfill_events)),
         "refreshed_events": refreshed_events,
@@ -251,11 +294,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "refreshed_events": summary.get("refreshed_events"),
                 "refreshed_sessions": summary.get("refreshed_sessions"),
                 "new_events_detected": summary.get("new_events_detected"),
+                "failed_events": len(summary.get("failed_event_ids") or {}),
+                "pruned": summary.get("pruned"),
             },
             ensure_ascii=False,
         )
     )
-    return 0
+    return 1 if summary.get("failed_event_ids") else 0
 
 
 def register_subparser(parser: argparse.ArgumentParser) -> None:

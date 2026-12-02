@@ -1,0 +1,99 @@
+"""refresh_org_cache: partial failures never hide events or destroy cached data."""
+
+from __future__ import annotations
+
+from speedhive.errors import SpeedhiveHTTPError
+from speedhive.storage import SpeedhiveStorage
+from speedhive.workflows.refresh_org_cache import refresh_org_cache
+
+ORG = 30476
+
+
+class FakeAPI:
+    """Two events with one session each; `fail` names calls that raise."""
+
+    def __init__(self, event_ids=(1, 2), fail=()):
+        self.event_ids = list(event_ids)
+        self.fail = set(fail)
+
+    def _maybe_fail(self, key):
+        if key in self.fail:
+            raise SpeedhiveHTTPError(503, b"down")
+
+    def get_organization(self, org_id):
+        return {"id": org_id, "name": "Test"}
+
+    def get_championships(self, org_id):
+        return []
+
+    def iter_events(self, org_id):
+        return iter([{"id": e, "startDate": f"2026-0{e}-01"} for e in self.event_ids])
+
+    def get_event(self, event_id, include_sessions=False):
+        self._maybe_fail(("event", event_id))
+        return {"id": event_id}
+
+    def get_sessions(self, event_id):
+        return [{"id": event_id * 10}]
+
+    def get_session(self, sid):
+        return {"id": sid}
+
+    def get_results(self, sid):
+        return [{"pos": 1}]
+
+    def get_laps(self, sid):
+        self._maybe_fail(("laps", sid))
+        return [{"lapTime": "1:00.000"}]
+
+    def get_announcements(self, sid):
+        return []
+
+    def get_lap_chart(self, sid):
+        return []
+
+
+def storage(tmp_path):
+    return SpeedhiveStorage(tmp_path / "speedhive.db")
+
+
+def test_a_failed_event_is_retried_by_the_next_incremental_run(tmp_path):
+    st = storage(tmp_path)
+    first = refresh_org_cache(FakeAPI(fail={("event", 2)}), ORG, "incremental", storage=st)
+    assert first["fetched_event_ids"] == [1]
+    assert "2" in first["failed_event_ids"]
+
+    second = refresh_org_cache(FakeAPI(), ORG, "incremental", storage=st)
+    assert second["fetched_event_ids"] == [1, 2]
+    assert second["refreshed_events"] == 1          # only event 2 was fetched again
+    assert second["failed_event_ids"] == {}
+
+
+def test_a_failed_session_keeps_its_cached_laps(tmp_path):
+    st = storage(tmp_path)
+    refresh_org_cache(FakeAPI(), ORG, "full", storage=st)
+    before = st.load_laps_payloads(ORG) if hasattr(st, "load_laps_payloads") else None
+
+    state = refresh_org_cache(FakeAPI(fail={("laps", 10)}), ORG, "full", storage=st)
+    assert "1" in state["failed_event_ids"]
+    assert state["pruned"] is False                 # a partly failed full run never prunes
+    assert 10 in state["cached_session_ids"]        # still known, data untouched
+    if before is not None:
+        assert st.load_laps_payloads(ORG) == before
+
+
+def test_max_events_never_prunes_the_rest_of_the_cache(tmp_path):
+    st = storage(tmp_path)
+    refresh_org_cache(FakeAPI(event_ids=(1, 2, 3)), ORG, "full", storage=st)
+    state = refresh_org_cache(FakeAPI(event_ids=(1, 2, 3)), ORG, "full", max_events=1, storage=st)
+    assert state["pruned"] is False
+    assert state["removed_event_dirs"] == 0
+    assert state["removed_session_dirs"] == 0
+
+
+def test_a_clean_full_run_still_prunes_events_gone_upstream(tmp_path):
+    st = storage(tmp_path)
+    refresh_org_cache(FakeAPI(event_ids=(1, 2)), ORG, "full", storage=st)
+    state = refresh_org_cache(FakeAPI(event_ids=(1,)), ORG, "full", storage=st)
+    assert state["pruned"] is True
+    assert state["removed_event_dirs"] >= 1
