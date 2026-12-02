@@ -1,9 +1,12 @@
 """Shared filesystem helpers for per-org track-record workflow state."""
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import threading
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterator
 
 from speedhive.ndjson import atomic_write_text, load_ndjson, save_ndjson
 
@@ -67,3 +70,44 @@ def load_parse_cache(p):
 
 def save_parse_cache(p, doc):
     save_json(p["parse_cache"], doc)
+
+
+# -- per-org write lock ------------------------------------------------------
+#
+# A scan (run_sync_and_diff) reads curated/candidates/rejected, works for a
+# while, then writes them back; a UI edit doing the same at the same time
+# lost one side's changes. Every function that writes these files takes the
+# org's lock: a thread lock (one process, several request threads) plus an
+# flock on <dir>/.lock (several processes, e.g. the UI and a CLI scan). It
+# is re-entrant per thread, so a locked function may call another.
+
+_locks_guard = threading.Lock()
+_thread_locks: Dict[str, threading.RLock] = {}
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def org_lock(paths: Dict[str, Path]) -> Iterator[None]:
+    directory = Path(paths["dir"])
+    key = str(directory.resolve())
+    with _locks_guard:
+        rlock = _thread_locks.setdefault(key, threading.RLock())
+    with rlock:
+        depth = getattr(_held, "depth", {})
+        _held.depth = depth
+        if depth.get(key, 0):
+            depth[key] += 1
+            try:
+                yield
+            finally:
+                depth[key] -= 1
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / ".lock", "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            depth[key] = 1
+            try:
+                yield
+            finally:
+                depth[key] = 0
+                fcntl.flock(handle, fcntl.LOCK_UN)

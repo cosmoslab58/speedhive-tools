@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from speedhive.workflows.track_records.curation import lap_time_to_seconds
-from speedhive.stores.track_records import load_curated, paths_for_org, save_curated
+from speedhive.stores.track_records import load_curated, org_lock, paths_for_org, save_curated
 
 
 _TRACK_RECORD_REQUIRED_FIELDS = ("classAbbreviation", "lapTime", "driverName", "date")
@@ -65,21 +65,22 @@ def import_curated_track_records_ndjson(
     if not incoming:
         raise ValueError("File contained no records.")
 
-    curated = load_curated(p)
+    with org_lock(p):
+        curated = load_curated(p)
 
-    def identity(r):
-        return (r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"), r.get("date"))
+        def identity(r):
+            return (r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"), r.get("date"))
 
-    if replace:
-        curated["records"] = incoming
-        notice = f"Replaced curated list with {len(incoming)} imported record(s)."
-    else:
-        existing = {identity(r) for r in curated.get("records", [])}
-        added = [r for r in incoming if identity(r) not in existing]
-        curated.setdefault("records", []).extend(added)
-        skipped = len(incoming) - len(added)
-        notice = f"Imported {len(added)} record(s)" + (f", skipped {skipped} duplicate(s)." if skipped else ".")
+        if replace:
+            curated["records"] = incoming
+            notice = f"Replaced curated list with {len(incoming)} imported record(s)."
+        else:
+            existing = {identity(r) for r in curated.get("records", [])}
+            added = [r for r in incoming if identity(r) not in existing]
+            curated.setdefault("records", []).extend(added)
+            skipped = len(incoming) - len(added)
+            notice = f"Imported {len(added)} record(s)" + (f", skipped {skipped} duplicate(s)." if skipped else ".")
 
-    curated["date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    save_curated(p, curated)
+        curated["date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        save_curated(p, curated)
     return notice

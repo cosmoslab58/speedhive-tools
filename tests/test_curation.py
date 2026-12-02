@@ -494,3 +494,82 @@ def test_atomic_write_leaves_no_temp_files(tmp_path):
     store.save_curated({"dir": tmp_path, "curated": target}, {"date": "2026-01-02", "records": [{"a": 2}]})
     assert [f.name for f in tmp_path.iterdir()] == ["curated.ndjson"]
     assert store.load_curated({"curated": target})["records"] == [{"a": 2}]
+
+
+# -- hardening (2026-12) -------------------------------------------------------
+
+
+def test_one_strict_lap_time_parser():
+    from speedhive.utils.lap_analysis import parse_lap_time, parse_time_value
+
+    assert parse_lap_time("1:01.861") == 61.861
+    assert parse_lap_time("58.204") == 58.204
+    assert parse_lap_time("1:02:03.5") == 3723.5          # h:mm:ss, not "62"
+    for junk in ("nan", "inf", "1:-5", "1:75.0", "abc", "", "0", "1:17:917x", None, True, -3, float("nan")):
+        assert parse_lap_time(junk) is None, junk
+    assert parse_time_value("1:02:03.5") == 3723.5
+    assert curation.lap_time_to_seconds("1:17:917") is None  # a colon typed for the period
+
+
+def _scan_with_record(tmp_path, org_id, lap_time):
+    from speedhive.storage import SpeedhiveStorage
+
+    storage = SpeedhiveStorage(tmp_path / "cache.db")
+    p = curation.paths_for_org(tmp_path, org_id)
+    p["dir"].mkdir(parents=True)
+    text = f"New Track Record ({lap_time}) for F6 by Sven de Vries."
+    _seed_announcement(storage, org_id, session_id=300, event_id=1, texts_with_ts=[
+        {"text": text, "timestamp": "2019-05-04"},
+    ], session_payload={"name": "Saturday Race 2", "type": "race"})
+
+    def bulk(texts):
+        return [{"lap_time": lap_time, "lap_time_seconds": None, "classification": "F6",
+                 "driver": "Sven de Vries", "marque": None, "llm_uncertain": False} for _ in texts]
+
+    return storage, p, curation.run_sync_and_diff(org_id, storage, tmp_path, bulk_parser=bulk)
+
+
+def test_an_unparseable_lap_time_is_rejected_visibly_not_dropped(tmp_path):
+    _, p, result = _scan_with_record(tmp_path, 780, "1:17:917")
+    assert result["candidates_found"] == 0
+    rejected = curation.load_rejected(p)["rejected"]
+    assert [(r["lapTime"], r["reason"]) for r in rejected] == [("1:17:917", "unparseable_lap_time")]
+
+
+def test_the_parse_cache_is_versioned(tmp_path):
+    _, p, _ = _scan_with_record(tmp_path, 781, "1:07.284")
+    doc = store.load_parse_cache(p)
+    assert doc["version"] == curation.PARSER_VERSION and doc["engine"] == "llm"
+
+
+def test_manual_records_with_a_junk_lap_time_are_refused(tmp_path):
+    p = curation.paths_for_org(tmp_path, 782)
+    p["dir"].mkdir(parents=True)
+    bad = {"classAbbreviation": "F6", "lapTime": "1:17:917", "driverName": "X", "date": "2026-01-01"}
+    assert curation.add_curated_record(p, bad) is None
+    good = dict(bad, lapTime="1:17.917")
+    assert curation.add_curated_record(p, good)["lapTime"] == "1:17.917"
+    assert curation.edit_curated_record(p, ("F6", "1:17.917", "X", "2026-01-01"), bad) is None
+
+
+def test_the_org_lock_is_reentrant_and_serializes_threads(tmp_path):
+    import threading
+    import time as _time
+
+    p = curation.paths_for_org(tmp_path, 783)
+    order = []
+
+    def worker(tag):
+        with store.org_lock(p):
+            with store.org_lock(p):          # re-entrant within a thread
+                order.append(f"{tag}-in")
+                _time.sleep(0.05)
+                order.append(f"{tag}-out")
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in "ab"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    # never interleaved: each "in" is followed by its own "out"
+    assert order[0][0] == order[1][0] and order[2][0] == order[3][0]

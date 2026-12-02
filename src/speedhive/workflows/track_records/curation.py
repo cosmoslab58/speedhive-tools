@@ -13,6 +13,7 @@ plain JSON documents.
 
 Works for any org_id; nothing here is specific to any one club/organization.
 """
+import functools
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from speedhive.ndjson import save_ndjson
-from speedhive.utils.lap_analysis import normalize_classification, normalize_name
+from speedhive.utils.lap_analysis import normalize_classification, normalize_name, parse_lap_time
 from speedhive.workflows.refresh_org_cache import refresh_org_cache
 from speedhive.stores.track_records import (
     load_candidates,
@@ -32,6 +33,7 @@ from speedhive.stores.track_records import (
     load_json,
     load_parse_cache,
     load_rejected,
+    org_lock,
     paths_for_org,
     save_candidates,
     save_curated,
@@ -40,32 +42,43 @@ from speedhive.stores.track_records import (
     save_rejected,
 )
 
-GOTIFY_URL = os.environ.get("GOTIFY_URL")
-GOTIFY_APP_TOKEN = os.environ.get("GOTIFY_APP_TOKEN")
 # Speedhive syncs are slow (lots of data per event) -- only re-sync if the
 # cache is older than this, unless the caller explicitly forces it.
 DEFAULT_STALE_AFTER_HOURS = float(os.environ.get("TRACK_RECORDS_STALE_HOURS", "20"))
 
-def lap_time_to_seconds(lap_time):
-    """Parse 'm:ss.mmm' or 'ss.mmm' into float seconds; None if unparseable.
+# Bump when the regex/LLM parsing logic changes, so announcements parsed by
+# an older version are parsed again instead of trusted from the cache.
+PARSER_VERSION = 2
 
-    Stricter than analysis.lap_analysis.parse_time_value on purpose: this one
-    is used to validate human-supplied lap times, so it must reject junk
-    rather than salvage digits out of it.
+
+def _locked_by_paths(fn):
+    """Run fn(p, ...) holding the org's write lock (see stores.org_lock)."""
+    @functools.wraps(fn)
+    def wrapper(p, *args, **kwargs):
+        with org_lock(p):
+            return fn(p, *args, **kwargs)
+    return wrapper
+
+
+def _locked_by_org(fn):
+    """Run fn(org_id, storage, track_records_root, ...) holding the org's lock."""
+    @functools.wraps(fn)
+    def wrapper(org_id, storage, track_records_root, *args, **kwargs):
+        with org_lock(paths_for_org(track_records_root, org_id)):
+            return fn(org_id, storage, track_records_root, *args, **kwargs)
+    return wrapper
+
+
+def lap_time_to_seconds(lap_time):
+    """'m:ss.mmm' or 'ss.mmm' to float seconds; None if unparseable.
+
+    The same strict parser as everywhere else (lap_analysis.parse_lap_time):
+    human-entered and announced times must reject junk such as "1:17:917"
+    (a colon typed for the period) rather than salvage digits.
     """
-    if not lap_time:
+    if lap_time is None or str(lap_time).count(":") > 1:
         return None
-    parts = str(lap_time).split(":")
-    if len(parts) > 2:
-        # e.g. "1:17:917" (colon typo'd in place of the ms period) -- a
-        # truncated float(parts[0]) would silently produce an absurd record
-        return None
-    try:
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        return float(parts[0])
-    except ValueError:
-        return None
+    return parse_lap_time(lap_time)
 
 
 # Only laps set in a race count as track records. Speedhive's session `type`
@@ -106,12 +119,19 @@ def is_race_session(session_name, session_type=None):
 
 
 def notify_gotify(title, message):
-    if not GOTIFY_URL or not GOTIFY_APP_TOKEN:
+    """Optional push to a Gotify-compatible server when new candidates appear.
+
+    Off unless GOTIFY_URL and GOTIFY_APP_TOKEN are set (read at call time, so
+    a host app can set them after import). The token goes in the
+    X-Gotify-Key header, never the URL, so it stays out of proxy/access logs.
+    """
+    url, token = os.environ.get("GOTIFY_URL"), os.environ.get("GOTIFY_APP_TOKEN")
+    if not url or not token:
         return
     try:
         data = urllib.parse.urlencode({"title": title, "message": message, "priority": 5}).encode()
-        url = f"{GOTIFY_URL.rstrip('/')}/message?token={GOTIFY_APP_TOKEN}"
-        urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10)
+        request = urllib.request.Request(f"{url.rstrip('/')}/message", data=data, headers={"X-Gotify-Key": token})
+        urllib.request.urlopen(request, timeout=10)
     except Exception as exc:
         print(f"Gotify notification failed: {exc}", file=sys.stderr)
 
@@ -222,11 +242,13 @@ def _find_by_identity(records, identity):
     )
 
 
+@_locked_by_paths
 def add_curated_record(p, fields):
     """Manually add a curated record (not derived from a scan candidate).
 
     `fields` is a dict with classAbbreviation/lapTime/driverName/marque/date.
-    Returns the saved record, or None if a required field is missing.
+    Returns the saved record, or None if a required field is missing or the
+    lap time is not a valid time (e.g. "1:17:917").
     """
     record = {
         "classAbbreviation": (fields.get("classAbbreviation") or "").strip(),
@@ -239,6 +261,9 @@ def add_curated_record(p, fields):
     }
     if not record["classAbbreviation"] or not record["lapTime"] or not record["date"]:
         return None
+    if lap_time_to_seconds(record["lapTime"]) is None:
+        # A typo'd time would be saved but never count as the class record.
+        return None
 
     curated = load_curated(p)
     curated.setdefault("records", []).append(record)
@@ -247,6 +272,7 @@ def add_curated_record(p, fields):
     return record
 
 
+@_locked_by_paths
 def edit_curated_record(p, orig_identity, fields):
     """Update an existing curated record's fields, matched by its original
     identity (since editing changes the very fields used to identify it).
@@ -257,7 +283,8 @@ def edit_curated_record(p, orig_identity, fields):
     a field also appends an entry to `edit_history`, so the full sequence of
     human corrections is visible later, not just the fact that one happened.
 
-    Returns the updated record, or None if not found / a required field is missing.
+    Returns the updated record, or None if not found / a required field is
+    missing / the lap time is not a valid time.
     """
     updated = {
         "classAbbreviation": (fields.get("classAbbreviation") or "").strip(),
@@ -267,6 +294,8 @@ def edit_curated_record(p, orig_identity, fields):
         "date": (fields.get("date") or "").strip(),
     }
     if not updated["classAbbreviation"] or not updated["lapTime"] or not updated["date"]:
+        return None
+    if lap_time_to_seconds(updated["lapTime"]) is None:
         return None
 
     curated = load_curated(p)
@@ -295,6 +324,7 @@ def edit_curated_record(p, orig_identity, fields):
     return target
 
 
+@_locked_by_paths
 def dedupe_curated_speedhive_additions(p):
     """Remove curated rows that duplicate an already-curated (class, lap
     time, driver) record -- same real record, just computed with a
@@ -355,6 +385,7 @@ def dedupe_curated_speedhive_additions(p):
     return {"removed": len(to_remove), "removed_records": to_remove}
 
 
+@_locked_by_paths
 def approve_all_candidates(p, only_action="new_record"):
     """Approve every pending candidate matching `only_action` straight into
     curated, using each candidate's own proposed values as-is.
@@ -372,6 +403,12 @@ def approve_all_candidates(p, only_action="new_record"):
     to_approve = [c for c in candidates if c.get("action") == only_action]
     remaining = [c for c in candidates if c.get("action") != only_action]
 
+    # Candidates are written first: if the process dies between the two
+    # writes, the worst case is approvals missing from curated (a rescan
+    # proposes them again), never the same records approved twice.
+    payload["candidates"] = remaining
+    save_candidates(p, payload)
+
     if to_approve:
         curated = load_curated(p)
         for c in to_approve:
@@ -388,11 +425,10 @@ def approve_all_candidates(p, only_action="new_record"):
         curated["date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         save_curated(p, curated)
 
-    payload["candidates"] = remaining
-    save_candidates(p, payload)
     return {"approved": len(to_approve), "skipped": len(remaining)}
 
 
+@_locked_by_paths
 def delete_curated_record(p, identity):
     """Remove a record from the curated list by identity.
 
@@ -432,6 +468,7 @@ def delete_curated_record(p, identity):
     return {"found": True, "permanent": False, "record": target}
 
 
+@_locked_by_org
 def restore_rejected_record(org_id, storage, track_records_root, identity, bulk_parser=None):
     """Undo a rejection/deletion by identity: unblock it and let a fresh
     scan decide whether it still qualifies as a candidate. Applies equally
@@ -599,6 +636,7 @@ def get_cache_status(org_id, storage, track_records_root, client=None):
     }
 
 
+@_locked_by_org
 def run_sync_and_diff(org_id, storage, track_records_root, progress_cb=None, parser=None, bulk_parser=None):
     """Extract + normalize + diff for one org, against the already-synced cache
     in storage. Does NOT perform the Speedhive sync itself -- callers are
@@ -624,7 +662,11 @@ def run_sync_and_diff(org_id, storage, track_records_root, progress_cb=None, par
     report("Extracting announcer-flagged records")
     engine = "llm" if bulk_parser is not None else "regex"
     cache_doc = load_parse_cache(p)
-    parse_cache = cache_doc.get("cache", {}) if cache_doc.get("engine") == engine else {}
+    parse_cache = (
+        cache_doc.get("cache", {})
+        if cache_doc.get("engine") == engine and cache_doc.get("version") == PARSER_VERSION
+        else {}
+    )
     new_parse_results = {}
     raw_records = storage.get_track_records(
         org_id,
@@ -729,10 +771,25 @@ def run_sync_and_diff(org_id, storage, track_records_root, progress_cb=None, par
             })
             continue
 
-        secs = row.get("lap_time_seconds")
+        secs = lap_time_to_seconds(row.get("lap_time"))
         if secs is None:
-            secs = lap_time_to_seconds(row.get("lap_time"))
-        if secs is None:
+            # Visible in Rejected (restorable), not silently dropped: the parse
+            # result is cached, so a bare `continue` would hide it for good.
+            reason = "unparseable_lap_time"
+            key = rejected_key(row.get("classification"), row.get("lap_time"), row.get("driver"), date_str)
+            if key in rejected_keys or key in seen_flagged_keys:
+                continue
+            seen_flagged_keys.add(key)
+            rejected_keys.add(key)
+            auto_rejected.append({
+                "classAbbreviation": row.get("classification"),
+                "lapTime": row.get("lap_time"),
+                "driverName": row.get("driver"),
+                "marque": row.get("marque"),
+                "date": date_str,
+                "rejected_at": _utc_now_iso(),
+                "reason": reason,
+            })
             continue
 
         proposed = {
@@ -796,7 +853,7 @@ def run_sync_and_diff(org_id, storage, track_records_root, progress_cb=None, par
     # work rather than silently losing a result.
     if new_parse_results:
         parse_cache.update(new_parse_results)
-        save_parse_cache(p, {"engine": engine, "cache": parse_cache})
+        save_parse_cache(p, {"engine": engine, "version": PARSER_VERSION, "cache": parse_cache})
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     save_ndjson(p["history"] / f"candidates_{stamp}.ndjson", payload, "candidates")

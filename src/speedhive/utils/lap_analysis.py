@@ -6,6 +6,7 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 import hashlib
 import json
+import math
 import re
 from collections import defaultdict
 from datetime import datetime
@@ -63,33 +64,45 @@ def load_session_map(dump_dir: Path, org: int) -> Dict[str, Dict[str, Any]]:
     return mapping
 
 
+_LAP_TIME_RE = re.compile(r"^(?:(\d+):)?(?:(\d+):)?(\d+)(?:\.(\d+))?$")
+
+
+def parse_lap_time(value: Any) -> Optional[float]:
+    """The one lap/duration parser: "ss.fff", "m:ss.fff" or "h:mm:ss.fff"
+    (or a number) to float seconds, else None.
+
+    Strict on purpose. Junk is rejected rather than salvaged: "nan", "inf",
+    negative parts, letters, seconds or minutes of 60+ after a colon, and
+    anything that is not a positive finite time all answer None.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value > 0 else None
+    m = _LAP_TIME_RE.match(str(value).strip())
+    if not m:
+        return None
+    first, second, secs, frac = m.groups()
+    if second is not None:          # h:mm:ss
+        hours, minutes = int(first), int(second)
+    elif first is not None:         # m:ss
+        hours, minutes = 0, int(first)
+    else:                           # ss
+        hours, minutes = 0, 0
+    seconds = int(secs) + (float("0." + frac) if frac else 0.0)
+    if (first is not None and seconds >= 60) or (second is not None and minutes >= 60):
+        return None
+    total = hours * 3600 + minutes * 60 + seconds
+    return total if total > 0 else None
+
+
 def parse_time_value(v: Any) -> Optional[float]:
-    """Parse a time value (string or numeric) to float seconds."""
-    if v is None:
-        return None
-    if isinstance(v, (int, float)):
-        return float(v)
-    s = str(v).strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except Exception:
-        pass
-    m = re.search(r"(?:(\d+):)?(\d+)(?:\.(\d+))?", s)
-    if m:
-        mins = m.group(1)
-        secs = m.group(2)
-        frac = m.group(3) or "0"
-        total = (int(mins) * 60 if mins else 0) + int(secs) + float("0." + frac)
-        return float(total)
-    m2 = re.search(r"(\d+\.\d+|\d+)", s)
-    if m2:
-        try:
-            return float(m2.group(1))
-        except Exception:
-            return None
-    return None
+    """Parse a time value (string or numeric) to float seconds.
+
+    Kept as the historical name; it is parse_lap_time. (It used to salvage
+    digits out of anything, so "1:02:03.5" read as 62 s.)
+    """
+    return parse_lap_time(v)
 
 
 def normalize_name(name: str) -> str:
@@ -472,14 +485,7 @@ def parse_track_record_text(text: str) -> Optional[Dict[str, Any]]:
         driver = driver_block
     driver = re.sub(r"^\s*\[\s*\d+\s*\]\s*", "", driver)
 
-    try:
-        parts = lap_time_str.split(":")
-        if len(parts) == 2:
-            lap_seconds = int(parts[0]) * 60 + float(parts[1])
-        else:
-            lap_seconds = float(lap_time_str)
-    except (ValueError, IndexError):
-        lap_seconds = None
+    lap_seconds = parse_lap_time(lap_time_str)
 
     return {
         "lap_time": lap_time_str,
