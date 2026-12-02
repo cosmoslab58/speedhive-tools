@@ -133,3 +133,25 @@ def test_an_event_that_always_fails_is_given_up_after_three_runs(tmp_path):
     assert 2 in state["fetched_event_ids"]
     again = refresh_org_cache(api, ORG, "incremental", storage=st)
     assert again["refreshed_events"] == 0          # not retried every run
+
+
+def test_progress_is_reported_and_stop_saves_what_was_fetched(tmp_path):
+    st = storage(tmp_path)
+    phases = []
+
+    def progress(phase, **fields):
+        phases.append((phase, fields))
+
+    def should_stop():
+        # stop once the first session has been saved
+        return any(p == "Importing sessions" and "sessions_done" in f and f["sessions_done"] >= 1 for p, f in phases)
+
+    state = refresh_org_cache(FakeAPI(), ORG, "full", storage=st, progress=progress, should_stop=should_stop)
+    assert state["stopped"] is True
+    assert state["pruned"] is False
+    assert state["fetched_event_ids"] == [1]       # event 1 finished before the stop
+    assert any(p == "Importing events" and f.get("events_total") == 2 for p, f in phases)
+
+    resumed = refresh_org_cache(FakeAPI(), ORG, "incremental", storage=st)
+    assert resumed["refreshed_events"] == 1         # only the unfinished event 2
+    assert resumed["fetched_event_ids"] == [1, 2]

@@ -7,7 +7,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 import httpx
 
@@ -94,6 +94,8 @@ def refresh_org_cache(
     recent_backfill_events: int = 0,
     cleanup_on_full: bool = True,
     storage: SpeedhiveStorage,
+    progress: Optional[Callable[..., None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Refresh cache for one organization.
 
@@ -114,7 +116,20 @@ def refresh_org_cache(
     Pruning in full mode only happens when the run saw the whole listing
     (`max_events` unset) and every event was fetched; otherwise a capped or
     partly failed run would delete good cached data.
+
+    Host apps can pass `progress(phase, **fields)` (fields such as
+    events_total, events_done, sessions_total, sessions_done, current_item)
+    and `should_stop()`. When should_stop() turns true the run stops between
+    sessions, saves what it fetched (so nothing is lost and the rest is picked
+    up next run, never pruned) and returns the state with "stopped": True.
     """
+    def report(phase: str, **fields: Any) -> None:
+        if progress is not None:
+            progress(phase, **fields)
+
+    def stopping() -> bool:
+        return bool(should_stop and should_stop())
+
     mode = (mode or "incremental").strip().lower()
     if mode not in {"full", "incremental"}:
         raise ValueError("mode must be 'full' or 'incremental'")
@@ -143,8 +158,11 @@ def refresh_org_cache(
     prev_full_at = previous_state.get("last_full_refresh_at")
     prev_incremental_at = previous_state.get("last_incremental_refresh_at")
 
+    report("Fetching organization", current_item="organization")
     organization = client.get_organization(org_id) or {"id": org_id, "name": f"Organization #{org_id}"}
+    report("Fetching championships", current_item="championships")
     championships = client.get_championships(org_id) or []
+    report("Fetching event list", current_item="events")
     events = list(client.iter_events(org_id))
     if max_events is not None:
         events = events[:max(0, int(max_events))]
@@ -186,7 +204,15 @@ def refresh_org_cache(
         eid for eid in (_safe_int(v) for v in previous_state.get("abandoned_event_ids") or []) if eid is not None
     }
 
+    stopped = False
+    events_total = sum(
+        1 for e in events if isinstance(e, dict) and _safe_int(e.get("id")) in refresh_event_ids
+    )
+    report("Importing events", events_total=events_total, events_done=0, current_item="")
     for event in events:
+        if stopped or stopping():
+            stopped = True
+            break
         if not isinstance(event, dict):
             continue
         event_id = _safe_int(event.get("id"))
@@ -194,6 +220,8 @@ def refresh_org_cache(
             continue
         if event_id not in refresh_event_ids:
             continue
+        event_name = event.get("name") or f"Event #{event_id}"
+        report("Importing events", current_item=f"Event: {event_name}")
 
         try:
             event_detail = client.get_event(event_id, include_sessions=True) or {}
@@ -207,12 +235,15 @@ def refresh_org_cache(
         refreshed_events += 1
 
         event_complete = True
-        for session in sessions:
-            if not isinstance(session, dict):
-                continue
+        session_list = [x for x in sessions if isinstance(x, dict) and _safe_int(x.get("id")) is not None]
+        report("Importing sessions", events_done=refreshed_events, sessions_total=len(session_list), sessions_done=0)
+        for sessions_done, session in enumerate(session_list, start=1):
+            if stopping():
+                stopped = True
+                event_complete = False
+                break
             sid = _safe_int(session.get("id"))
-            if sid is None:
-                continue
+            report("Importing sessions", current_item=f"{event_name} → {session.get('name') or f'Session #{sid}'}")
 
             try:
                 session_detail = client.get_session(sid) or {}
@@ -236,6 +267,7 @@ def refresh_org_cache(
 
             known_session_ids.add(sid)
             refreshed_sessions += 1
+            report("Importing sessions", sessions_done=sessions_done)
 
         if event_complete:
             fetched_event_ids.add(event_id)
@@ -256,8 +288,14 @@ def refresh_org_cache(
     for eid in abandoned_event_ids:
         failed_event_ids.pop(eid, None)
 
-    pruned = mode == "full" and cleanup_on_full and max_events is None and not failed_event_ids
+    pruned = mode == "full" and cleanup_on_full and max_events is None and not failed_event_ids and not stopped
+    if stopped and mode == "full":
+        # A stopped full run never pruned or fetched everything; keep what the
+        # previous runs had fetched so the next run doesn't redo it all.
+        fetched_event_ids |= set(previous_event_ids) & current_event_id_set
+        known_session_ids |= previous_session_ids
     if pruned:
+        report("Cleaning up old cache", current_item="")
         storage_removed_events, storage_removed_sessions = storage.prune_org(org_id, current_event_id_set, known_session_ids)
         removed_event_dirs += storage_removed_events
         removed_session_dirs += storage_removed_sessions
@@ -288,6 +326,7 @@ def refresh_org_cache(
         "failed_event_attempts": {str(k): v for k, v in sorted(failed_event_attempts.items())},
         "abandoned_event_ids": sorted(abandoned_event_ids),
         "pruned": pruned,
+        "stopped": stopped,
         "new_events_detected": len(new_event_ids),
         "backfill_events_requested": int(max(0, recent_backfill_events)),
         "refreshed_events": refreshed_events,
